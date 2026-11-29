@@ -59,3 +59,7 @@ end
 @testset "IsingReference.jl" begin
     include("test_IsingReference.jl")
 end
+
+@testset "Biased monitored dynamics" begin
+    include("test_BiasedMonitoredDynamics.jl")
+end

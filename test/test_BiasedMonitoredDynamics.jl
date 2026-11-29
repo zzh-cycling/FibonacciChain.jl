@@ -1,0 +1,112 @@
+using Test, FibonacciChain, LinearAlgebra
+include("../exm/Bulk_measure/biased_monitored_dynamics.jl")
+
+@testset "Biased Born ensemble" begin
+    model = AnyonModel(FibonacciAnyon(), 4; pbc=true)
+    d = length(anyon_basis(model))
+    gamma, beta = 0.3, 0.5
+    h = bias_field(beta, gamma)
+    P = FibonacciChain.measure_matrix(model, Inf, 2, true)
+    @test P*P ≈ P
+    @test tr(P) ≈ 3  # vacuum fusion subspace at L=4
+    a, b = sqrt((1+gamma)/2), sqrt((1-gamma)/2)
+    Mp, Mm = b*I+(a-b)*P, a*I+(b-a)*P
+    @test Mp ≈ FibonacciChain.measure_matrix(model, atanh(gamma), 2, true)
+    @test Mm ≈ FibonacciChain.measure_matrix(model, atanh(gamma), 2, false)
+    @test Mp'*Mp+Mm'*Mm ≈ I
+    @test exp(h)*Mp'*Mp+exp(-h)*Mm'*Mm ≈ cosh(h)*I+gamma*sinh(h)*(2P-I)
+    rho0 = Matrix{Float64}(I, d, d)/d
+    zero_bias = exact_biased_density(4, 3, rho0; gamma_even=gamma)
+    @test zero_bias.rho ≈ rho0
+    @test abs(zero_bias.logZ) < 1e-12
+
+    psi = [1.0; zeros(d-1)]
+    target = exact_biased_density(4, 1, psi*psi'; gamma_even=gamma, beta)
+    total = zeros(d, d)
+    z = 0.0
+    for record in 0:15
+        state = copy(psi)
+        A = 0
+        # One full odd-then-even period; enumerate every record exactly.
+        for (event, site) in enumerate((1, 3, 2, 4))
+            plus = !iszero(record & (1 << (event-1)))
+            state = _biased_kraus(model, state, site, gamma, plus)
+            A += plus ? 1 : -1
+        end
+        total .+= exp(h*A) .* (state*state')
+        z += exp(h*A)*sum(abs2, state)
+    end
+    @test target.rho ≈ total/z atol=1e-12
+    @test target.logZ ≈ log(z) atol=1e-12
+
+    x = simulate_biased_born(4, 2; gamma_even=gamma, seed=42)
+    @test x.samples == simulate_biased_born(4, 2; gamma_even=gamma, seed=42).samples
+    @test norm(x.state) ≈ 1
+    @test x.A[end] == sum(s -> s ? -1 : 1, x.samples)
+    @test x.B_even[end]+x.B_odd[end] ≈ atanh(gamma)*x.A[end]/2
+    state = copy(psi)
+    logp = 0.0
+    for layer in 1:4, (column, site) in enumerate((isodd(layer) ? 1 : 2):2:4)
+        state = _biased_kraus(model, state, site, gamma, !x.samples[layer, column])
+        probability = sum(abs2, state)
+        logp += log(probability)
+        state ./= sqrt(probability)
+    end
+    @test state ≈ x.state
+    @test logp ≈ x.logp[end]
+    summary = tilted_mean([1., 2., 3.], zeros(3))
+    @test summary.mean == 2
+    @test summary.ess ≈ 3
+    @test summary.logZ ≈ 0
+    @test tilted_mean([1., 2.], [1000., 1000.]).mean == 1.5
+    @test_throws ArgumentError bias_field(0, 1)
+    @test_throws ArgumentError tilted_mean([1.], [-Inf])
+end
+
+@testset "Tilted SMC" begin
+    L, t = 6, 4
+    model = AnyonModel(FibonacciAnyon(), L; pbc=true)
+    d = length(anyon_basis(model))
+    psi = [1.0; zeros(d-1)]
+    rho0 = psi * psi'
+    P = FibonacciChain.measure_matrix(model, Inf, 2, true)
+    gamma_odd, gamma_even = 0.5, 0.9
+    n = 4096
+
+    for (beta, threshold) in ((0.0, 0.5), (-1.0, 0.95), (1.0, 0.0))
+        exact = exact_biased_density(L, t, rho0; gamma_odd, gamma_even, beta)
+        result = simulate_biased_smc(L, t; gamma_odd, gamma_even, beta,
+            nparticles=n, ess_threshold=threshold, seed=42)
+        @test sum(result.weights) ≈ 1
+        @test all(state -> isapprox(norm(state), 1; atol=1e-12), result.states)
+        @test all(layer -> layer < 2t, result.resampled_layers)
+        @test isempty(result.resampled_layers) == (beta >= 0)
+        probabilities = [real(dot(state, P * state)) for state in result.states]
+        @test dot(result.weights, probabilities) ≈ real(tr(P * exact.rho)) atol=0.02
+        @test result.logZ ≈ exact.logZ atol=0.07
+
+        # d_beta logZ is the mean signed record score, including resampled histories.
+        delta = 1e-5
+        logZ_hi = exact_biased_density(L, t, rho0; gamma_odd, gamma_even, beta=beta+delta).logZ
+        logZ_lo = exact_biased_density(L, t, rho0; gamma_odd, gamma_even, beta=beta-delta).logZ
+        scores = bias_field(1, gamma_odd) .* result.A_odd .+ bias_field(1, gamma_even) .* result.A_even
+        @test dot(result.weights, scores) ≈ (logZ_hi-logZ_lo)/(2delta) atol=0.12
+        if iszero(beta)
+            @test abs(result.logZ) < 1e-12
+            @test all(ess -> isapprox(ess, n; atol=1e-9), result.ess_history)
+        end
+    end
+
+    # At gamma=0 the proposal changes the outcome counts, but all weights stay equal.
+    stable = simulate_biased_smc(4, 2; gamma_even=0.0, h=1000.0, nparticles=16)
+    @test stable.logZ ≈ 8*(1000-log(2)) atol=1e-10
+    @test all(==(4), stable.A_odd) && all(==(4), stable.A_even)
+    @test all(==(1/16), stable.weights)
+
+    projective = (; gamma_even=1.0, gamma_odd=0.0, h=-0.3)
+    exact = exact_biased_density(L, 2, rho0; projective...)
+    result = simulate_biased_smc(L, 2; projective..., nparticles=n, seed=42)
+    probabilities = [real(dot(state, P * state)) for state in result.states]
+    @test dot(result.weights, probabilities) ≈ real(tr(P * exact.rho)) atol=0.02
+    @test result.logZ ≈ exact.logZ atol=0.05
+end
