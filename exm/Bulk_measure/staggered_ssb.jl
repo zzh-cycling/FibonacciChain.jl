@@ -3,9 +3,23 @@ using JLD2
 using LinearAlgebra
 using Random
 
+function _staggered_reference_entropy!(reference_entropy, sector_probabilities, time, states)
+    # The two columns have distinct Y eigenvalues, so their overlap vanishes.
+    w₁ = sum(abs2, view(states, :, 1))
+    wτ = sum(abs2, view(states, :, 2))
+    weight = w₁ + wτ
+    p₁, pτ = w₁ / weight, wτ / weight
+    sector_probabilities[time, 1] = p₁
+    sector_probabilities[time, 2] = pτ
+    # Match the small-eigenvalue cutoff used by ee.
+    reference_entropy[time] = (p₁ > 1e-8 ? -p₁ * log(p₁) : 0.0) +
+        (pτ > 1e-8 ? -pτ * log(pτ) : 0.0)
+    return nothing
+end
+
 """
     simulate_staggered_ssb(L, λ_even, λ_odd, t; mode=:Born, seed=1,
-                                        sign=true, samples=nothing)
+        sign=true, samples=nothing, compute_final_observables=true, return_state=false)
 
 Prepare |0> Π1|00…0> + |1> Πτ|00…0> with the original sector weights.
 Each period applies odd sites 1:2:L with λ_odd, then even sites 2:2:L with λ_even.
@@ -20,7 +34,8 @@ The return value additionally carries final-state observables from
 scaling `final_subsystem_entropy`, Y expectations (`y_expectation` and
 `y_expectation_by_reference`) and the τ-sector projected occupation correlation
 `occupation_correlation_tau`. The large joint state is returned only when
-`return_state=true`, such as for continuation.
+`return_state=true`, such as for continuation. Set `compute_final_observables=false`
+to obtain the entropy dynamics and measurement record without constructing dense Y.
 """
 function simulate_staggered_ssb(
     L::Integer,
@@ -31,6 +46,7 @@ function simulate_staggered_ssb(
     seed::Integer = 1,
     sign::Bool = true,
     samples::Union{Nothing,BitMatrix} = nothing,
+    compute_final_observables::Bool = true,
     return_state::Bool = false,
 )
     L >= 4 && iseven(L) || throw(ArgumentError("L must be even and at least 4"))
@@ -50,55 +66,65 @@ function simulate_staggered_ssb(
     initial_state = zeros(length(basis))
     initial_state[1] = 1
     ϕ = (1 + √5) / 2
-    Y = topological_charge_operator(model)
-    Ystate = Y * initial_state
+    Ystate = [Fsymmetry_coef(model, path, first(basis)) for path in basis]
     state_y₁ = (Ystate .+ inv(ϕ) .* initial_state) ./ (ϕ + inv(ϕ))
     state_yτ = initial_state .- state_y₁
-    joint_state = vcat(state_y₁, state_yτ)
-    joint_state ./= norm(joint_state)
+    states = hcat(state_y₁, state_yτ)
+    states ./= norm(states)
+    buffer = similar(states)
 
     rng = MersenneTwister(seed)
-    configs = map((λ_odd, λ_even)) do λ
-        MeasureConfig(
-            τ = isinf(λ) ? 1000.0 : Float64(λ),
-            t₂ = Int(t),
-            mode = mode,
-            rng = rng,
-            enable_τ_eff = false,
-        )
+    configs = map(1:2, (λ_odd, λ_even)) do layer, λ
+        FibonacciChain._obtain_measurement_config(model, layer + 1,
+            isinf(λ) ? 1000.0 : Float64(λ))
     end
     record = falses(2t, L÷2)
     sample_free_energy = zeros(2t)
     reference_entropy = zeros(t+1)
     sector_probabilities = zeros(t+1, 2)
-    ρ = reference_rdm(model, [1], joint_state)
-    ρ ./= real(tr(ρ))
-    reference_entropy[1] = ee(ρ)
-    sector_probabilities[1, :] = real.(diag(ρ))
+    _staggered_reference_entropy!(reference_entropy, sector_probabilities, 1, states)
 
     for step in 1:t
         for layer in 1:2
             index = 2(step-1) + layer
-            # The existing Kraus map favors its sign; complement it to suppress s.
-            layer_sample = mode == :sample ? .!samples[index, :] : nothing
-            # Library layer 2 is odd; layer 3 is even.
-            outcome = reference_boundary_evolution(
-                model, joint_state, configs[layer], layer_sample; layer_idx = index + 1,
-            )
-            joint_state = outcome.state
-            all(isfinite, joint_state) || error("Invalid state at layer $index")
-            record[index, :] = .!outcome.sample
-            sample_free_energy[index] = outcome.free_energy
+            sites, layer_model, strength = configs[layer]
+            free_energy = 0.0
+            for (event, site) in enumerate(sites)
+                if mode == :Born
+                    FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
+                        strength, states, site, false)
+                    p₀ = sum(abs2, buffer)
+                    suppressed_vacuum = rand(rng) < p₀
+                    probability = suppressed_vacuum ? p₀ : 1 - p₀
+                    if !suppressed_vacuum
+                        FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
+                            strength, states, site, true)
+                    end
+                else
+                    suppressed_vacuum = samples[index, event]
+                    FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
+                        strength, states, site, !suppressed_vacuum)
+                    probability = sum(abs2, buffer)
+                end
+                probability > 0 && isfinite(probability) || error("Invalid branch at layer $index, site $site")
+                buffer .*= inv(sqrt(probability))
+                states, buffer = buffer, states
+                record[index, event] = suppressed_vacuum
+                free_energy -= log(probability)
+            end
+            sample_free_energy[index] = Float32(free_energy)
         end
-        ρ = reference_rdm(model, [1], joint_state)
-        ρ ./= real(tr(ρ))
-        reference_entropy[step+1] = ee(ρ)
-        sector_probabilities[step+1, :] = real.(diag(ρ))
+        _staggered_reference_entropy!(reference_entropy, sector_probabilities, step+1, states)
     end
 
-    final_observables = _staggered_final_observables(model, joint_state, Y)
-    final_observables = (;
-        (key => value for (key, value) in pairs(final_observables) if key != :reference_weights)...)
+    joint_state = vec(states)
+    final_observables = if compute_final_observables
+        Y = topological_charge_operator(model)
+        result = _staggered_final_observables(model, joint_state, Y)
+        (; (key => value for (key, value) in pairs(result) if key != :reference_weights)...)
+    else
+        (;)
+    end
     state_record = return_state ? (; state = joint_state) : (;)
 
     return (;
@@ -498,39 +524,45 @@ function simulate_staggered_sector_lyapunov(
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    length(ARGS) >= 5 || error(
-        "Usage: julia --project exm/Bulk_measure/staggered_ssb.jl L lambda_even lambda_odd t Born|sample [seed] [sign] [output.jld2]",
+    entropy_only = "--entropy-only" in ARGS
+    args = filter(!=("--entropy-only"), ARGS)
+    length(args) >= 5 || error(
+        "Usage: julia --project exm/Bulk_measure/staggered_ssb.jl L lambda_even lambda_odd t Born|sample [seed] [sign] [output.jld2] [--entropy-only]",
     )
-    L = parse(Int, ARGS[1])
-    λ_even = parse(Float64, ARGS[2])
-    λ_odd = parse(Float64, ARGS[3])
-    t = parse(Int, ARGS[4])
-    mode = Symbol(ARGS[5])
-    seed = length(ARGS) >= 6 ? parse(Int, ARGS[6]) : 1
-    sign = length(ARGS) >= 7 ? parse(Int, ARGS[7]) == 1 : true
+    L = parse(Int, args[1])
+    λ_even = parse(Float64, args[2])
+    λ_odd = parse(Float64, args[3])
+    t = parse(Int, args[4])
+    mode = Symbol(args[5])
+    seed = length(args) >= 6 ? parse(Int, args[6]) : 1
+    sign = length(args) >= 7 ? parse(Int, args[7]) == 1 : true
     branch = mode == :Born ? "Born" : sign ? "sample_s1" : "sample_stau"
-    output = length(ARGS) >= 8 ? ARGS[8] : joinpath(
-        @__DIR__, "../data/Bulk_measure/staggered_ssb", branch,
+    root = entropy_only ? "staggered_ssb/reference_entropy" : "staggered_ssb"
+    output = length(args) >= 8 ? args[8] : joinpath(
+        @__DIR__, "../data/Bulk_measure", root, branch,
         "L$L", "lambda_even$(λ_even)_lambda_odd$(λ_odd)", "t$t", "trajectory_seed$seed.jld2",
     )
     ispath(output) && error("Output already exists: $output")
-    result = simulate_staggered_ssb(L, λ_even, λ_odd, t; mode, seed, sign)
-    n_states = min(10, length(anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc = true))))
-    spectrum = staggered_lyapunov_spectrum(result; n_states = n_states)
-    result = (; result...,
-        n_states,
-        local_log_stretches = spectrum.local_log_stretches,
-        lyapunov_exponents = spectrum.lyapunov_exponents,
-        free_energy_spectrum = spectrum.free_energy_spectrum,
-        numerical_rank = spectrum.numerical_rank,
-        rank_rtol = spectrum.rank_rtol,
-        frame_seed = spectrum.frame_seed,
-        lyapunov_method = spectrum.method,
-        missing_value_convention = spectrum.missing_value_convention,
-    )
+    result = simulate_staggered_ssb(L, λ_even, λ_odd, t; mode, seed, sign,
+        compute_final_observables = !entropy_only)
+    if !entropy_only
+        n_states = min(10, length(anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc = true))))
+        spectrum = staggered_lyapunov_spectrum(result; n_states = n_states)
+        result = (; result...,
+            n_states,
+            local_log_stretches = spectrum.local_log_stretches,
+            lyapunov_exponents = spectrum.lyapunov_exponents,
+            free_energy_spectrum = spectrum.free_energy_spectrum,
+            numerical_rank = spectrum.numerical_rank,
+            rank_rtol = spectrum.rank_rtol,
+            frame_seed = spectrum.frame_seed,
+            lyapunov_method = spectrum.method,
+            missing_value_convention = spectrum.missing_value_convention,
+        )
+    end
     mkpath(dirname(abspath(output)))
     JLD2.jldsave(output; result...)
     println("Saved $output")
     println("S_R(0)=$(first(result.reference_entropy)), S_R(t)=$(last(result.reference_entropy))")
-    t > 0 && println("final running QR estimates: $(spectrum.lyapunov_exponents[:, end])")
+    !entropy_only && t > 0 && println("final running QR estimates: $(spectrum.lyapunov_exponents[:, end])")
 end

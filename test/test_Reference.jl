@@ -1065,7 +1065,7 @@ end
     λ_even, λ_odd = 0.7, 0.2
 
     for sign in (true, false)
-        result = simulate_staggered_ssb(4, λ_even, λ_odd, 3; mode = :sample, sign)
+        result = simulate_staggered_ssb(4, λ_even, λ_odd, 3; mode = :sample, sign, return_state = true)
         generator_even = sum(FibonacciChain.measure_matrix(model, 1000.0, i, sign) for i in 2:2:4)
         generator_odd = sum(FibonacciChain.measure_matrix(model, 1000.0, i, sign) for i in 1:2:4)
         period = exp(-λ_even * generator_even) * exp(-λ_odd * generator_odd)
@@ -1076,16 +1076,36 @@ end
         @test result.measurement_sites_even == [2, 4]
         @test result.measurement_sites_odd == [1, 3]
         @test result.sector_probabilities[1, :] ≈ [norm(P₁ * initial_state)^2, norm((I - P₁) * initial_state)^2]
-        even_only = simulate_staggered_ssb(4, λ_even, 0.0, 3; mode = :sample, sign)
+        even_only = simulate_staggered_ssb(4, λ_even, 0.0, 3; mode = :sample, sign, return_state = true)
         expected_even = kron(Matrix{Float64}(I, 2, 2), exp(-3λ_even * generator_even)) * initial_joint
         expected_even ./= norm(expected_even)
         @test even_only.state ≈ expected_even atol = 1e-12
     end
 
-    born = simulate_staggered_ssb(4, λ_even, λ_odd, 8; seed = 123)
-    replay = simulate_staggered_ssb(4, λ_even, λ_odd, 8; mode = :sample, samples = born.samples)
+    born = simulate_staggered_ssb(4, λ_even, λ_odd, 8; seed = 123, return_state = true)
+    replay = simulate_staggered_ssb(4, λ_even, λ_odd, 8; mode = :sample,
+        samples = born.samples, compute_final_observables = false, return_state = true)
     @test born.state ≈ replay.state atol = 1e-12
     @test born.reference_entropy ≈ replay.reference_entropy atol = 1e-12
+    @test !hasproperty(replay, :final_subsystem_entropy)
+    @test hasproperty(born, :final_subsystem_entropy)
+    state = initial_joint / norm(initial_joint)
+    configs = map((λ_odd, λ_even)) do λ
+        MeasureConfig(τ = λ, mode = :sample, t₂ = born.t, enable_τ_eff = false)
+    end
+    for layer in axes(born.samples, 1)
+        outcome = reference_boundary_evolution(model, state, configs[mod1(layer, 2)],
+            .!born.samples[layer, :]; layer_idx = layer+1)
+        state = outcome.state
+        @test born.sample_free_energy[layer] ≈ outcome.free_energy atol = 1e-7
+        if iseven(layer)
+            time = layer ÷ 2 + 1
+            ρ = reference_rdm(model, [1], state)
+            ρ ./= tr(ρ)
+            @test born.sector_probabilities[time, :] ≈ diag(ρ) atol = 1e-12
+            @test born.reference_entropy[time] ≈ ee(ρ) atol = 1e-12
+        end
+    end
     @test born.times == collect(0:8)
     @test size(born.samples) == (16, 2)
     @test length(born.sample_free_energy) == 16
@@ -1093,7 +1113,7 @@ end
     zero_strength = simulate_staggered_ssb(4, 0.0, 0.0, 5; seed = 2)
     @test zero_strength.reference_entropy ≈ fill(first(zero_strength.reference_entropy), 6) atol = 1e-12
     @test born.layer_order == "odd_then_even"
-    projective = simulate_staggered_ssb(4, Inf, 0.0, 4; mode = :sample)
+    projective = simulate_staggered_ssb(4, Inf, 0.0, 4; mode = :sample, return_state = true)
     generator = [FibonacciChain.measure_matrix(model, 1000.0, i, true) for i in 2:2:4]
     expected = initial_joint
     for P in generator
@@ -1103,8 +1123,9 @@ end
     @test projective.state ≈ expected atol = 1e-12
     @test projective.reference_entropy[2:end] ≈ fill(projective.reference_entropy[2], 4) atol = 1e-12
     @test projective.γ_even == 1 && projective.γ_odd == 0
-    mixed = simulate_staggered_ssb(4, Inf, atanh(0.8), 8; seed = 123)
-    mixed_replay = simulate_staggered_ssb(4, Inf, atanh(0.8), 8; mode = :sample, samples = mixed.samples)
+    mixed = simulate_staggered_ssb(4, Inf, atanh(0.8), 8; seed = 123, return_state = true)
+    mixed_replay = simulate_staggered_ssb(4, Inf, atanh(0.8), 8; mode = :sample,
+        samples = mixed.samples, return_state = true)
     @test mixed.state ≈ mixed_replay.state atol = 1e-12
     @test all(isfinite, mixed.reference_entropy)
     roundoff = simulate_staggered_ssb(12, Inf, atanh(0.8), 48; seed = 316)
@@ -1147,7 +1168,7 @@ end
         end
     end
 
-    trajectory = simulate_staggered_ssb(4, Inf, atanh(0.9), 3; seed = 123)
+    trajectory = simulate_staggered_ssb(4, Inf, atanh(0.9), 3; seed = 123, return_state = true)
     result = staggered_projected_occupation_correlation(trajectory; sites)
     branches = reshape(trajectory.state, dimension, 2)
     physical = staggered_projected_occupation_correlation(4, vec(sum(branches; dims = 2)); sites)
