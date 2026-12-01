@@ -68,7 +68,8 @@ end
 
 """
     simulate_staggered_ssb(L, λ_even, λ_odd, t; mode=:Born, seed=1,
-        sign=true, samples=nothing, compute_final_observables=true, return_state=false)
+        sign=true, samples=nothing, compute_final_observables=true, return_state=false,
+        period_observer=nothing)
     simulate_staggered_ssb(L, (λ₁, λ₂, λ₀), t; kwargs...)
 
 Prepare |0> Π1|00…0> + |1> Πτ|00…0> with the original sector weights.
@@ -89,6 +90,8 @@ scaling `final_subsystem_entropy`, Y expectations (`y_expectation` and
 `occupation_correlation_tau`. The large joint state is returned only when
 `return_state=true`, such as for continuation. Set `compute_final_observables=false`
 to obtain the entropy dynamics and measurement record without evaluating the final observables.
+If supplied, `period_observer(t, state)` runs at t=0 and after each complete
+period. Treat the passed state as read-only and copy it if retaining it.
 """
 simulate_staggered_ssb(L::Integer, λ_even::Real, λ_odd::Real, t::Integer; kwargs...) =
     simulate_staggered_ssb(L, (λ_odd, λ_even), t; kwargs...)
@@ -103,6 +106,7 @@ function simulate_staggered_ssb(
     samples::Union{Nothing,BitMatrix} = nothing,
     compute_final_observables::Bool = true,
     return_state::Bool = false,
+    period_observer = nothing,
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
     n_layers = length(layer_sites)
@@ -135,6 +139,7 @@ function simulate_staggered_ssb(
     reference_entropy = zeros(t+1)
     sector_probabilities = zeros(t+1, 2)
     _staggered_reference_entropy!(reference_entropy, sector_probabilities, 1, states)
+    isnothing(period_observer) || period_observer(0, vec(states))
 
     for step in 1:t
         for layer in eachindex(layer_sites)
@@ -144,6 +149,7 @@ function simulate_staggered_ssb(
                 record, index, rng, samples)
         end
         _staggered_reference_entropy!(reference_entropy, sector_probabilities, step+1, states)
+        isnothing(period_observer) || period_observer(step, vec(states))
     end
 
     joint_state = vec(states)
