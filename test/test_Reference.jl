@@ -1143,7 +1143,11 @@ end
     initial = simulate_staggered_ssb(L, λ_layers, 0;
         return_state = true, compute_final_observables = false)
     blocks = reshape(initial.state, :, 2)
-    born = simulate_staggered_ssb(L, λ_layers, t; seed = 33, return_state = true)
+    states_by_period = Vector{Float64}[]
+    observer = (step, state) -> push!(states_by_period, copy(state))
+    born = simulate_staggered_ssb(L, λ_layers, t;
+        seed = 33, return_state = true, period_observer = observer)
+    @test length(states_by_period) == t+1 && states_by_period[1] == initial.state
     @test born.measurement_sites_by_layer == ([1, 4], [2, 5], [3, 6])
     @test born.λ_layers == λ_layers && born.γ_layers == tanh.(λ_layers)
     @test born.times == collect(0:t) && size(born.samples) == (3t, L÷3)
@@ -1175,6 +1179,7 @@ end
         product = period_matrix(born.samples[3(step-1)+1:3step, :])
         blocks = product * blocks
         w = vec(sum(abs2, blocks; dims = 1))
+        @test states_by_period[step+1] ≈ vec(blocks) ./ norm(blocks) atol = 1e-12
         @test born.sector_probabilities[step+1, :] ≈ w ./ sum(w) atol = 1e-12
         factor = qr(product * frame)
         @test spectrum.local_log_stretches[:, step] ≈ log.(abs.(diag(factor.R))) atol = 1e-12
