@@ -1135,6 +1135,68 @@ end
     @test_throws ArgumentError simulate_staggered_ssb(4, λ_even, -0.1, 8)
 end
 
+@testset "Staggered modulation by three" begin
+    L, t = 6, 3
+    λ_layers = (0.0, 0.31, 0.78)
+    model = AnyonModel(FibonacciAnyon(), L; pbc = true)
+    dimension = length(anyon_basis(model))
+    initial = simulate_staggered_ssb(L, λ_layers, 0;
+        return_state = true, compute_final_observables = false)
+    blocks = reshape(initial.state, :, 2)
+    born = simulate_staggered_ssb(L, λ_layers, t; seed = 33, return_state = true)
+    @test born.measurement_sites_by_layer == ([1, 4], [2, 5], [3, 6])
+    @test born.λ_layers == λ_layers && born.γ_layers == tanh.(λ_layers)
+    @test born.times == collect(0:t) && size(born.samples) == (3t, L÷3)
+    replay = simulate_staggered_ssb(L, λ_layers, t; mode = :sample,
+        samples = born.samples, return_state = true, compute_final_observables = false)
+    @test born.state ≈ replay.state atol = 1e-12
+    @test born.reference_entropy ≈ replay.reference_entropy atol = 1e-12
+
+    function period_matrix(record)
+        product = Matrix{Float64}(I, dimension, dimension)
+        for layer in 1:3, (column, site) in enumerate(layer:3:L)
+            kraus = FibonacciChain.measure_matrix(model, λ_layers[layer], site, !record[layer, column])
+            product = kraus * product
+        end
+        return product
+    end
+
+    record = born.samples[1:3, :]
+    T = translation_matrix(model)
+    fixed = period_matrix(trues(3, L÷3))
+    @test T^3 * fixed ≈ fixed * T^3 atol = 1e-12
+    @test norm(T * fixed - fixed * T) > 1e-4
+    @test T^3 * period_matrix(record) * T'^3 ≈ period_matrix(circshift(record, (0, 1))) atol = 1e-12
+
+    seed = 53
+    frame = Matrix(qr(randn(MersenneTwister(seed), dimension, 4)).Q)[:, 1:4]
+    spectrum = staggered_lyapunov_spectrum(born; n_states = 4, seed)
+    for step in 1:t
+        product = period_matrix(born.samples[3(step-1)+1:3step, :])
+        blocks = product * blocks
+        w = vec(sum(abs2, blocks; dims = 1))
+        @test born.sector_probabilities[step+1, :] ≈ w ./ sum(w) atol = 1e-12
+        factor = qr(product * frame)
+        @test spectrum.local_log_stretches[:, step] ≈ log.(abs.(diag(factor.R))) atol = 1e-12
+        frame = Matrix(factor.Q)[:, 1:4]
+    end
+    @test born.state ≈ vec(blocks) ./ norm(blocks) atol = 1e-12
+
+    for (sector, y) in ((:trivial, (1+sqrt(5.0))/2), (:tau, (1-sqrt(5.0))/2))
+        trajectory, sector_spectrum = simulate_staggered_sector_lyapunov(
+            L, λ_layers, t; sector, n_states = 3, trajectory_seed = 55)
+        @test size(trajectory.samples) == (3t, L÷3)
+        @test trajectory.y_expectation_values ≈ fill(y, t) atol = 1e-12
+        @test maximum(sector_spectrum.sector_leakage) < 1e-12
+    end
+    odd = simulate_staggered_ssb(9, (Inf, 0.4, 0.2), 2; seed = 33)
+    @test all(isfinite, odd.reference_entropy)
+    @test size(odd.occupation_correlation_tau) == (9, 9)
+    @test_throws ArgumentError simulate_staggered_ssb(8, λ_layers, t)
+    @test_throws DimensionMismatch simulate_staggered_ssb(L, λ_layers, t;
+        mode = :sample, samples = falses(2t, L÷2))
+end
+
 @testset "Staggered projected occupation correlations" begin
     model = AnyonModel(FibonacciAnyon(), 4; pbc = true)
     basis = anyon_basis(model)

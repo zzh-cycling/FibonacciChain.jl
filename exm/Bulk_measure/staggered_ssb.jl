@@ -17,17 +17,70 @@ function _staggered_reference_entropy!(reference_entropy, sector_probabilities, 
     return nothing
 end
 
+function _staggered_layer_sites(L, λ_layers)
+    n_layers = length(λ_layers)
+    n_layers in (2, 3) || throw(ArgumentError("expected two or three layer strengths"))
+    L >= 4 && L % n_layers == 0 || throw(ArgumentError("L must be at least 4 and divisible by $n_layers"))
+    all(λ -> !isnan(λ) && λ >= 0, λ_layers) ||
+        throw(ArgumentError("layer strengths must be nonnegative (Inf is the projective limit)"))
+    return ntuple(layer -> layer:n_layers:Int(L), n_layers)
+end
+
+function _staggered_layer_metadata(λ_layers, layer_sites)
+    if length(λ_layers) == 2
+        λ_odd, λ_even = Float64.(λ_layers)
+        return (; λ_even, λ_odd, γ_even=tanh(λ_even), γ_odd=tanh(λ_odd),
+            measurement_sites_even=collect(layer_sites[2]), measurement_sites_odd=collect(layer_sites[1]),
+            time_unit="complete_odd_then_even_period", layer_order="odd_then_even")
+    end
+    strengths = Float64.(λ_layers)
+    return (; λ_layers=strengths, γ_layers=tanh.(strengths),
+        measurement_sites_by_layer=map(collect, layer_sites), translation_period=3,
+        time_unit="complete_three_layer_period", layer_order="mod3_1_2_0")
+end
+
+function _staggered_evolve_layer!(states, buffer, basis, model, strength, sites,
+    record, index, rng, samples)
+    free_energy = 0.0
+    for (event, site) in enumerate(sites)
+        if isnothing(samples)
+            FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site, false)
+            p₀ = sum(abs2, buffer)
+            suppressed_vacuum = rand(rng) < p₀
+            probability = suppressed_vacuum ? p₀ : 1 - p₀
+            if !suppressed_vacuum
+                FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site, true)
+            end
+        else
+            suppressed_vacuum = samples[index, event]
+            FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site,
+                !suppressed_vacuum)
+            probability = sum(abs2, buffer)
+        end
+        probability > 0 && isfinite(probability) || error("Invalid branch at layer $index, site $site")
+        buffer .*= inv(sqrt(probability))
+        states, buffer = buffer, states
+        record[index, event] = suppressed_vacuum
+        free_energy -= log(probability)
+    end
+    return states, buffer, Float32(free_energy)
+end
+
 """
     simulate_staggered_ssb(L, λ_even, λ_odd, t; mode=:Born, seed=1,
         sign=true, samples=nothing, compute_final_observables=true, return_state=false)
+    simulate_staggered_ssb(L, (λ₁, λ₂, λ₀), t; kwargs...)
 
 Prepare |0> Π1|00…0> + |1> Πτ|00…0> with the original sector weights.
-Each period applies odd sites 1:2:L with λ_odd, then even sites 2:2:L with λ_even.
+Each two-layer period applies odd sites 1:2:L, then even sites 2:2:L. With three
+strengths, L must be divisible by 3 and each period measures the site classes
+1, 2, 0 modulo 3 in that order. The Born instrument is covariant under
+translation by three, with the same translation applied to its outcomes.
 Each event uses K_s = exp(-λ Π_i^s) / sqrt(1+exp(-2λ)) at its layer strength.
 Here sign=true labels the suppressed vacuum channel, and false the τ channel.
 Use mode=:Born to sample K_s, or :sample for a fixed record (default: all sign).
-Time counts complete odd-then-even periods; no endpoint half-strength layer is added.
-Fixed samples have size (2t,L÷2), with odd/even rows for odd/even bonds respectively.
+Time counts complete periods; no endpoint half-strength layer is added.
+For m layers, fixed samples have size (m*t,L÷m), in period and layer order.
 Reference entropy is in nats and includes t=0. λ=Inf gives the exact projective limit.
 The return value additionally carries final-state observables from
 [`_staggered_final_observables`](@ref): per-reference-block subsystem entropy
@@ -35,12 +88,14 @@ scaling `final_subsystem_entropy`, Y expectations (`y_expectation` and
 `y_expectation_by_reference`) and the τ-sector projected occupation correlation
 `occupation_correlation_tau`. The large joint state is returned only when
 `return_state=true`, such as for continuation. Set `compute_final_observables=false`
-to obtain the entropy dynamics and measurement record without constructing dense Y.
+to obtain the entropy dynamics and measurement record without evaluating the final observables.
 """
+simulate_staggered_ssb(L::Integer, λ_even::Real, λ_odd::Real, t::Integer; kwargs...) =
+    simulate_staggered_ssb(L, (λ_odd, λ_even), t; kwargs...)
+
 function simulate_staggered_ssb(
     L::Integer,
-    λ_even::Real,
-    λ_odd::Real,
+    λ_layers::Tuple{Vararg{Real}},
     t::Integer;
     mode::Symbol = :Born,
     seed::Integer = 1,
@@ -49,16 +104,16 @@ function simulate_staggered_ssb(
     compute_final_observables::Bool = true,
     return_state::Bool = false,
 )
-    L >= 4 && iseven(L) || throw(ArgumentError("L must be even and at least 4"))
-    all(λ -> !isnan(λ) && λ >= 0, (λ_even, λ_odd)) ||
-        throw(ArgumentError("λ_even and λ_odd must be nonnegative (Inf is the projective limit)"))
+    layer_sites = _staggered_layer_sites(L, λ_layers)
+    n_layers = length(layer_sites)
     t >= 0 || throw(ArgumentError("t must be nonnegative"))
     mode ∈ (:Born, :sample) || throw(ArgumentError("mode must be :Born or :sample"))
     mode == :Born && samples !== nothing &&
         throw(ArgumentError("A fixed record requires mode=:sample"))
+    record_size = (n_layers*t, L÷n_layers)
     if mode == :sample
-        samples = isnothing(samples) ? BitMatrix(fill(sign, 2t, L÷2)) : copy(samples)
-        size(samples) == (2t, L÷2) || throw(DimensionMismatch("samples must have size (2t,L÷2)"))
+        samples = isnothing(samples) ? BitMatrix(fill(sign, record_size)) : samples
+        size(samples) == record_size || throw(DimensionMismatch("samples must have size $record_size"))
     end
 
     model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
@@ -74,45 +129,19 @@ function simulate_staggered_ssb(
     buffer = similar(states)
 
     rng = MersenneTwister(seed)
-    configs = map(1:2, (λ_odd, λ_even)) do layer, λ
-        FibonacciChain._obtain_measurement_config(model, layer + 1,
-            isinf(λ) ? 1000.0 : Float64(λ))
-    end
-    record = falses(2t, L÷2)
-    sample_free_energy = zeros(2t)
+    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    record = falses(record_size)
+    sample_free_energy = zeros(n_layers*t)
     reference_entropy = zeros(t+1)
     sector_probabilities = zeros(t+1, 2)
     _staggered_reference_entropy!(reference_entropy, sector_probabilities, 1, states)
 
     for step in 1:t
-        for layer in 1:2
-            index = 2(step-1) + layer
-            sites, layer_model, strength = configs[layer]
-            free_energy = 0.0
-            for (event, site) in enumerate(sites)
-                if mode == :Born
-                    FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
-                        strength, states, site, false)
-                    p₀ = sum(abs2, buffer)
-                    suppressed_vacuum = rand(rng) < p₀
-                    probability = suppressed_vacuum ? p₀ : 1 - p₀
-                    if !suppressed_vacuum
-                        FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
-                            strength, states, site, true)
-                    end
-                else
-                    suppressed_vacuum = samples[index, event]
-                    FibonacciChain._measuremap_frame_impl!(buffer, basis, layer_model,
-                        strength, states, site, !suppressed_vacuum)
-                    probability = sum(abs2, buffer)
-                end
-                probability > 0 && isfinite(probability) || error("Invalid branch at layer $index, site $site")
-                buffer .*= inv(sqrt(probability))
-                states, buffer = buffer, states
-                record[index, event] = suppressed_vacuum
-                free_energy -= log(probability)
-            end
-            sample_free_energy[index] = Float32(free_energy)
+        for layer in eachindex(layer_sites)
+            index = n_layers*(step-1) + layer
+            states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
+                states, buffer, basis, model, strengths[layer], layer_sites[layer],
+                record, index, rng, samples)
         end
         _staggered_reference_entropy!(reference_entropy, sector_probabilities, step+1, states)
     end
@@ -128,17 +157,15 @@ function simulate_staggered_ssb(
     state_record = return_state ? (; state = joint_state) : (;)
 
     return (;
-        L=Int(L), λ_even=Float64(λ_even), λ_odd=Float64(λ_odd),
-        γ_even=tanh(Float64(λ_even)), γ_odd=tanh(Float64(λ_odd)),
+        L=Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
         t=Int(t), times=collect(0:t), mode, seed=Int(seed), sign,
-        measurement_sites_even=collect(2:2:L), measurement_sites_odd=collect(1:2:L),
         samples=record, sample_free_energy,
         initial_reference_entropy=first(reference_entropy), reference_entropy,
         sector_probabilities,
         initial_state="all_zero_fusion_path", reference_assignment="0:y=1; 1:y=tau",
         kraus_operator="exp(-lambda*Pi_i^s)/sqrt(1+exp(-2lambda))",
         sample_convention="true: suppressed vacuum channel; false: suppressed tau channel",
-        time_unit="complete_odd_then_even_period", layer_order="odd_then_even", enable_τ_eff=false,
+        enable_τ_eff=false,
         final_observables..., state_record...,
     )
 end
@@ -215,7 +242,7 @@ function staggered_projected_occupation_correlation(
     sector::Symbol = :tau,
     Y = nothing,
 )
-    L >= 4 && iseven(L) || throw(ArgumentError("L must be even and at least 4"))
+    L >= 4 || throw(ArgumentError("L must be at least 4"))
     sector ∈ (:tau, :one) || throw(ArgumentError("sector must be :tau or :one"))
     !isempty(sites) && allunique(sites) &&
         all(i -> i isa Integer && 1 <= i <= L, sites) ||
@@ -260,9 +287,10 @@ staggered_projected_occupation_correlation(result::NamedTuple; kwargs...) =
 """
     staggered_lyapunov_spectrum(L, λ_even, λ_odd, samples;
                                n_states=10, sector=:all, seed=0, rank_rtol=100eps(Float64))
+    staggered_lyapunov_spectrum(L, (λ₁, λ₂, λ₀), samples; kwargs...)
 
 Running QR estimates along a measurement record from [`simulate_staggered_ssb`](@ref).
-Each period applies the odd layer, then the even layer, with the physical Kraus
+Each period uses the same layer order as the trajectory, with the physical Kraus
 normalization exp(-λ Π_i^s)/sqrt(1+exp(-2λ)). The record labels the suppressed
 channel, so its bits are complemented when calling the native measurement map.
 
@@ -293,27 +321,28 @@ including the scalar odd-layer Kraus normalization. Random-record product ranks
 are not zero-mode counts of a fixed projector Hamiltonian. Ensemble averages
 must retain `-Inf`; finite-only conditional means describe a different ensemble.
 """
+staggered_lyapunov_spectrum(L::Integer, λ_even::Real, λ_odd::Real, samples::BitMatrix; kwargs...) =
+    staggered_lyapunov_spectrum(L, (λ_odd, λ_even), samples; kwargs...)
+
 function staggered_lyapunov_spectrum(
     L::Integer,
-    λ_even::Real,
-    λ_odd::Real,
+    λ_layers::Tuple{Vararg{Real}},
     samples::BitMatrix;
     n_states::Int = 10,
     sector::Symbol = :all,
     seed::Integer = 0,
     rank_rtol::Real = 100eps(Float64),
 )
-    L >= 4 && iseven(L) || throw(ArgumentError("L must be even and at least 4"))
-    all(λ -> !isnan(λ) && λ >= 0, (λ_even, λ_odd)) ||
-        throw(ArgumentError("λ_even and λ_odd must be nonnegative (Inf is the projective limit)"))
+    layer_sites = _staggered_layer_sites(L, λ_layers)
+    n_layers = length(layer_sites)
     isfinite(rank_rtol) && 0 < rank_rtol < 1 ||
         throw(ArgumentError("rank_rtol must lie strictly between zero and one"))
     sector ∈ (:all, :trivial, :tau) ||
         throw(ArgumentError("sector must be :all, :trivial (y=1) or :tau (y=τ)"))
     D, n_cols = size(samples)
-    iseven(D) || throw(ArgumentError("samples must have an even number of rows (odd+even layers)"))
-    periods = D ÷ 2
-    n_cols == L ÷ 2 || throw(DimensionMismatch("samples must have $(L÷2) columns, got $n_cols"))
+    D % n_layers == 0 || throw(ArgumentError("samples must contain complete $n_layers-layer periods"))
+    periods = D ÷ n_layers
+    n_cols == L ÷ n_layers || throw(DimensionMismatch("samples must have $(L÷n_layers) columns, got $n_cols"))
 
     model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
     basis = anyon_basis(model)
@@ -346,9 +375,10 @@ function staggered_lyapunov_spectrum(
         k_now = size(states, 2)
         k_now == 0 && break
         local_log_stretches[1:k_now, step] .= 0
-        for (layer, λ) in enumerate((λ_odd, λ_even))
+        for (layer, λ) in enumerate(λ_layers)
+            sites = layer_sites[layer]
             if λ == 0
-                local_log_stretches[1:k_now, step] .-= L * log(2) / 4
+                local_log_stretches[1:k_now, step] .-= length(sites) * log(2) / 2
                 continue
             end
             # Subdivision keeps every finite local factor well-conditioned and
@@ -357,12 +387,11 @@ function staggered_lyapunov_spectrum(
             δ = isinf(λ) ? 1000.0 : Float64(λ / n_substeps)
             correction = isinf(λ) ? 0.0 :
                 (log1p(exp(-2δ)) - log1p(exp(-2λ)) / n_substeps) / 2
-            sites = layer == 1 ? (1:2:L) : (2:2:L)
             for (column, site) in enumerate(sites), _ in 1:n_substeps
                 propagated = similar(states)
                 FibonacciChain._measuremap_frame_impl!(
                     propagated, basis, model, δ, states, site,
-                    !samples[2(step-1)+layer, column],
+                    !samples[n_layers*(step-1)+layer, column],
                 )
                 if isinf(λ)
                     # SVD determines rank only; rotating/sorting the QR flag
@@ -418,20 +447,21 @@ end
 Convenience wrapper taking the named tuple returned by
 [`simulate_staggered_ssb`](@ref).
 """
-staggered_lyapunov_spectrum(result::NamedTuple; kwargs...) =
-    staggered_lyapunov_spectrum(
-        result.L, result.λ_even, result.λ_odd, result.samples; kwargs...,
-    )
+function staggered_lyapunov_spectrum(result::NamedTuple; kwargs...)
+    strengths = hasproperty(result, :λ_layers) ? result.λ_layers : (result.λ_odd, result.λ_even)
+    return staggered_lyapunov_spectrum(result.L, strengths, result.samples; kwargs...)
+end
 
 """
     simulate_staggered_sector_lyapunov(L, λ_even, λ_odd, t;
         sector=:trivial, n_states=10, trajectory_seed=1, seed=0,
         rank_rtol=100eps(Float64))
+    simulate_staggered_sector_lyapunov(L, (λ₁, λ₂, λ₀), t; kwargs...)
 
 Generate a Born trajectory from the normalized projection of the all-τ fusion
 path into one topological charge sector, then compute its sector-restricted
 running QR spectrum. `sector=:trivial` selects y=1 (Y=ϕ), while `:tau` selects
-y=τ (Y=-1/ϕ). Each period applies the odd layer followed by the even layer.
+y=τ (Y=-1/ϕ). The layer order is the same as in [`simulate_staggered_ssb`](@ref).
 
 Returns `(trajectory, spectrum)`. The trajectory contains the final physical
 state, samples in the same suppressed-channel convention as
@@ -439,10 +469,12 @@ state, samples in the same suppressed-channel convention as
 expectation after every period. `seed` controls the initial QR frame and
 `trajectory_seed` controls Born sampling independently.
 """
+simulate_staggered_sector_lyapunov(L::Integer, λ_even::Real, λ_odd::Real, t::Integer; kwargs...) =
+    simulate_staggered_sector_lyapunov(L, (λ_odd, λ_even), t; kwargs...)
+
 function simulate_staggered_sector_lyapunov(
     L::Integer,
-    λ_even::Real,
-    λ_odd::Real,
+    λ_layers::Tuple{Vararg{Real}},
     t::Integer;
     sector::Symbol = :trivial,
     n_states::Int = 10,
@@ -450,9 +482,8 @@ function simulate_staggered_sector_lyapunov(
     seed::Integer = 0,
     rank_rtol::Real = 100eps(Float64),
 )
-    L >= 4 && iseven(L) || throw(ArgumentError("L must be even and at least 4"))
-    all(λ -> !isnan(λ) && λ >= 0, (λ_even, λ_odd)) ||
-        throw(ArgumentError("λ_even and λ_odd must be nonnegative (Inf is the projective limit)"))
+    layer_sites = _staggered_layer_sites(L, λ_layers)
+    n_layers = length(layer_sites)
     t >= 1 || throw(ArgumentError("t must be positive"))
     sector ∈ (:trivial, :tau) ||
         throw(ArgumentError("sector must be :trivial (y=1) or :tau (y=τ)"))
@@ -468,38 +499,28 @@ function simulate_staggered_sector_lyapunov(
     state = (Y * initial_state .- y_other .* initial_state) ./ (y_eigenvalue - y_other)
     state_norm = norm(state)
     state_norm > 1e-14 || error("The all-τ path has zero weight in the $sector sector")
-    state ./= state_norm
+    states = reshape(state ./ state_norm, :, 1)
+    buffer = similar(states)
 
     rng = MersenneTwister(trajectory_seed)
-    configs = map((λ_odd, λ_even)) do λ
-        MeasureConfig(
-            τ = isinf(λ) ? 1000.0 : Float64(λ),
-            t₂ = Int(t),
-            mode = :Born,
-            rng = rng,
-            enable_τ_eff = false,
-        )
-    end
-    samples = falses(2t, L÷2)
-    sample_free_energy = zeros(2t)
+    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    samples = falses(n_layers*t, L÷n_layers)
+    sample_free_energy = zeros(n_layers*t)
     y_expectation_values = zeros(t)
 
     for step in 1:t
-        for layer in 1:2
-            index = 2(step-1) + layer
-            outcome = reference_boundary_evolution(
-                model, state, configs[layer]; layer_idx = index + 1,
-            )
-            state = outcome.state
-            all(isfinite, state) || error("Invalid state at layer $index")
-            samples[index, :] = .!outcome.sample
-            sample_free_energy[index] = outcome.free_energy
+        for layer in eachindex(layer_sites)
+            index = n_layers*(step-1) + layer
+            states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
+                states, buffer, basis, model, strengths[layer], layer_sites[layer],
+                samples, index, rng, nothing)
         end
+        state = vec(states)
         y_expectation_values[step] = real(dot(state, Y * state)) / sum(abs2, state)
     end
 
     spectrum = staggered_lyapunov_spectrum(
-        L, λ_even, λ_odd, samples;
+        L, λ_layers, samples;
         n_states, sector, seed, rank_rtol,
     )
     maximum(abs.(y_expectation_values .- y_eigenvalue)) < 1e-5 ||
@@ -508,37 +529,43 @@ function simulate_staggered_sector_lyapunov(
         error("the Lyapunov frame left the $sector sector")
 
     trajectory = (;
-        L = Int(L), λ_even = Float64(λ_even), λ_odd = Float64(λ_odd),
-        γ_even = tanh(Float64(λ_even)), γ_odd = tanh(Float64(λ_odd)),
+        L = Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
         t = Int(t), sector, y_eigenvalue, trajectory_seed = Int(trajectory_seed),
         state, samples, sample_free_energy, y_expectation_values,
         sample_convention = "true: suppressed vacuum channel; false: suppressed tau channel",
-        time_unit = "complete_odd_then_even_period", layer_order = "odd_then_even",
     )
     return trajectory, spectrum
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
     entropy_only = "--entropy-only" in ARGS
-    args = filter(!=("--entropy-only"), ARGS)
-    length(args) >= 5 || error(
-        "Usage: julia --project exm/Bulk_measure/staggered_ssb.jl L lambda_even lambda_odd t Born|sample [seed] [sign] [output.jld2] [--entropy-only]",
+    mod3 = "--mod3" in ARGS
+    args = filter(arg -> arg ∉ ("--entropy-only", "--mod3"), ARGS)
+    n_layers = mod3 ? 3 : 2
+    length(args) >= n_layers+3 || error(
+        "Usage: julia --project exm/Bulk_measure/staggered_ssb.jl " *
+        "L lambda_even lambda_odd t Born|sample [seed] [sign] [output.jld2] [--entropy-only]\n" *
+        "       julia --project exm/Bulk_measure/staggered_ssb.jl --mod3 " *
+        "L lambda_1 lambda_2 lambda_0 t Born|sample [seed] [sign] [output.jld2] [--entropy-only]",
     )
     L = parse(Int, args[1])
-    λ_even = parse(Float64, args[2])
-    λ_odd = parse(Float64, args[3])
-    t = parse(Int, args[4])
-    mode = Symbol(args[5])
-    seed = length(args) >= 6 ? parse(Int, args[6]) : 1
-    sign = length(args) >= 7 ? parse(Int, args[7]) == 1 : true
+    strengths = Tuple(parse.(Float64, args[2:n_layers+1]))
+    λ_layers = mod3 ? strengths : reverse(strengths)
+    t = parse(Int, args[n_layers+2])
+    mode = Symbol(args[n_layers+3])
+    seed = parse(Int, get(args, n_layers+4, "1"))
+    sign = parse(Int, get(args, n_layers+5, "1")) == 1
     branch = mode == :Born ? "Born" : sign ? "sample_s1" : "sample_stau"
-    root = entropy_only ? "staggered_ssb/reference_entropy" : "staggered_ssb"
-    output = length(args) >= 8 ? args[8] : joinpath(
+    root = mod3 ? "staggered_ssb/mod3" : "staggered_ssb"
+    entropy_only && (root = joinpath(root, "reference_entropy"))
+    parameter_dir = mod3 ? "lambda_1$(strengths[1])_lambda_2$(strengths[2])_lambda_0$(strengths[3])" :
+        "lambda_even$(strengths[1])_lambda_odd$(strengths[2])"
+    output = get(args, n_layers+6, joinpath(
         @__DIR__, "../data/Bulk_measure", root, branch,
-        "L$L", "lambda_even$(λ_even)_lambda_odd$(λ_odd)", "t$t", "trajectory_seed$seed.jld2",
-    )
+        "L$L", parameter_dir, "t$t", "trajectory_seed$seed.jld2",
+    ))
     ispath(output) && error("Output already exists: $output")
-    result = simulate_staggered_ssb(L, λ_even, λ_odd, t; mode, seed, sign,
+    result = simulate_staggered_ssb(L, λ_layers, t; mode, seed, sign,
         compute_final_observables = !entropy_only)
     if !entropy_only
         n_states = min(10, length(anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc = true))))
