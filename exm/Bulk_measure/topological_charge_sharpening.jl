@@ -119,10 +119,11 @@ const BULK_MEASURE_CONFIG = joinpath(@__DIR__, "config.jl")
             end
             reference_density_matrix = reference_rdm(model, outcome.state)
         else
-            initial_state = zeros(length(anyon_basis(model)))
+            basis = anyon_basis(model)
+            initial_state = zeros(length(basis))
             initial_state[1] = 1
 
-            Ystate = topological_charge_operator(model) * initial_state
+            Ystate = topological_symmetry_basismap(model, first(basis))
             state_y₁ = (Ystate .- yτ .* initial_state) ./ (ϕ - yτ)
             p_y₁ = real(dot(state_y₁, state_y₁))
             p_yτ = 1.0 - p_y₁

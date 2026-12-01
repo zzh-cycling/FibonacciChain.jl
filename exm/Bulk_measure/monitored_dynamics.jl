@@ -327,7 +327,7 @@ const BULK_MEASURE_CONFIG = joinpath(@__DIR__, "config.jl")
                 t₂ = periods,
                 track_y_expectation = !final_only,
             )
-            Y = final_only ? topological_charge_operator(model) : nothing
+            Y = final_only ? topological_charge_map(model) : nothing
             (model, initial_state, config, Y)
         end
     end

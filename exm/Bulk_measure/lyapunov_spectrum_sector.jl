@@ -58,12 +58,10 @@ the sector eigenvalue and `ȳ` the other one, `P = (Y - ȳ I)/(y - ȳ)`.
 """
 function initial_sector_state(model::AnyonModel{FibonacciAnyon}, spec)
     model.pbc || error("The topological $(spec.title) sector requires periodic boundaries")
-    Y = topological_charge_operator(model)
-    P = (Y - spec.other_eigenvalue * I(size(Y, 1))) /
-        (spec.y_eigenvalue - spec.other_eigenvalue)
-    state = zeros(Float64, length(anyon_basis(model)))
-    state[1] = 1.0
-    projected = P * state
+    basis = anyon_basis(model)
+    projected = topological_symmetry_basismap(model, first(basis))
+    projected[1] -= spec.other_eigenvalue
+    projected ./= spec.y_eigenvalue - spec.other_eigenvalue
     weight = real(dot(projected, projected))
     weight > 1e-14 || error("The all-τ path has zero $(spec.title) weight")
     return projected / sqrt(weight)

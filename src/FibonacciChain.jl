@@ -27,6 +27,8 @@ export anyon_basis,
     anyon_rdm_sec,
     Fsymmetry_coef,
     topological_charge_operator,
+    topological_charge_map,
+    topological_sector_dimension,
     kramers_wannier_operator,
     kramers_wannier_map,
     kramers_wannier_expectation

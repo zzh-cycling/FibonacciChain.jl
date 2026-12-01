@@ -102,12 +102,10 @@ function sector_data(sector::Symbol)
 end
 
 function initial_sector_state(model, spec)
-    Y = topological_charge_operator(model)
-    projector = (Y - spec.other * I(size(Y, 1))) /
-                (spec.eigenvalue - spec.other)
-    state = zeros(Float64, length(anyon_basis(model)))
-    state[1] = 1.0
-    state = projector * state
+    basis = anyon_basis(model)
+    state = [Fsymmetry_coef(model, path, first(basis)) for path in basis]
+    state[1] -= spec.other
+    state ./= spec.eigenvalue - spec.other
     normalize!(state)
     return state
 end

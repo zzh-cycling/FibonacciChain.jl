@@ -445,3 +445,36 @@ end
     S2 = ee(ρ2r)
     @test S1 ≈ S2
 end
+
+@testset "factorized Fibonacci topological charge" begin
+    rng = MersenneTwister(42)
+    for pbc in (false, true), L in (1, 2, 3, 4, 8, 9, 12)
+        model = AnyonModel(FibonacciAnyon(), L; pbc)
+        dense = topological_charge_operator(model)
+        Y = topological_charge_map(model)
+        n = size(dense, 1)
+        x = randn(rng, Float32, n)
+        states = randn(rng, ComplexF64, n, 3)
+        @test size(Y) == size(dense)
+        @test size(Y, 2) == n
+        @test eltype(Y) == Float64
+        @test Y * x ≈ dense * x
+        @test Y * view(states, :, 1) ≈ dense * view(states, :, 1)
+        @test Y * states ≈ dense * states
+        @test size(Y * states[:, 1:0]) == (n, 0)
+        @test_throws DimensionMismatch Y * zeros(n + 1)
+        @test_throws DimensionMismatch Y * zeros(n + 1, 0)
+    end
+end
+
+@testset "periodic Fibonacci sector dimensions" begin
+    ϕ = (1 + √5) / 2
+    for L in 2:10
+        model = AnyonModel(FibonacciAnyon(), L; pbc = true)
+        spectrum = eigvals(Symmetric(topological_charge_operator(model)))
+        @test topological_sector_dimension(model, :trivial) == count(y -> y ≈ ϕ, spectrum)
+        @test topological_sector_dimension(model, :tau) == count(y -> y ≈ -inv(ϕ), spectrum)
+    end
+    model = AnyonModel(FibonacciAnyon(), 8; pbc = false)
+    @test_throws ArgumentError topological_sector_dimension(model, :tau)
+end

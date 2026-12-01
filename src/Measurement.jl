@@ -1830,7 +1830,7 @@ function _tracked_y_operator(model::AnyonModel, enabled::Bool)
 end
 
 _tracked_y_operator(model::AnyonModel{FibonacciAnyon}) =
-    topological_charge_operator(model)
+    topological_charge_map(model)
 
 # For spin-1/2 models the tracked "Y" is the non-invertible Kramers-Wannier
 # duality operator — the Ising analogue of the Fibonacci topological charge.
@@ -2178,7 +2178,7 @@ function postselection_glide_spectrum(
     translation = translation_matrix(model)
     glide = translation * first_layer
     glide_eigen = eigen(glide)
-    Y = topological_charge_operator(model)
+    Y = topological_charge_map(model)
 
     count = length(glide_eigen.values)
     transfer_eigenvalues = zeros(ComplexF64, count)
@@ -2486,10 +2486,10 @@ function lyapunov_spectrum_topological_sector(
     ϕ = (1 + √5) / 2
     y_eigenvalue = sector == :trivial ? ϕ : -inv(ϕ)
     y_other = sector == :trivial ? -inv(ϕ) : ϕ
-    Y = topological_charge_operator(model)
+    sector_dimension = topological_sector_dimension(model, sector)
+    Y = topological_charge_map(model)
     l = size(Y, 1)
-    P = Symmetric((Y - y_other * I(l)) / (y_eigenvalue - y_other))
-    sector_dimension = round(Int, tr(P))
+    project(states) = (Y * states .- y_other .* states) ./ (y_eigenvalue - y_other)
     n_states >= 1 || throw(ArgumentError("n_states must be positive"))
     n_states <= sector_dimension || error(
         "requested n_states=$n_states, but the $sector sector dimension is $sector_dimension",
@@ -2501,7 +2501,7 @@ function lyapunov_spectrum_topological_sector(
     for i in 1:k
         states[i, i] = 1.0
     end
-    factor = qr(P * states)
+    factor = qr(project(states))
     minimum(abs.(diag(factor.R)[1:k])) > 1e-12 || error(
         "the first $k basis vectors are linearly dependent after $sector projection; " *
         "reduce n_states",
@@ -2529,7 +2529,7 @@ function lyapunov_spectrum_topological_sector(
         # Roundoff is removed by an explicit sector projection. Since every
         # Fibonacci measurement transfer matrix commutes with Y, this changes
         # only numerical leakage, not the exact restricted dynamics.
-        states = Matrix(qr(P * Matrix(factor.Q)[:, 1:k]).Q)[:, 1:k]
+        states = Matrix(qr(project(Matrix(factor.Q)[:, 1:k])).Q)[:, 1:k]
         sector_leakage[step] = norm(Y * states - y_eigenvalue * states) / norm(states)
         if track_momentum
             momentum_weight_history[:, :, step] = momentum_weights(model, states)

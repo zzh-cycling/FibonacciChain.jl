@@ -27,7 +27,7 @@ Time zero is the original initial state. Only the original record's last layer
 has half strength; intermediate time slices do not acquire a new endpoint layer.
 """
 function replay_projected_occupation_correlation(model, sample, τ, times;
-    sites=collect(1:model.N), Y=topological_charge_operator(model),
+    sites=collect(1:model.N), Y=topological_charge_map(model),
     initial_state=nothing, sector::Symbol=:tau,
 )
     model isa AnyonModel{FibonacciAnyon} && model.pbc && iseven(model.N) ||
@@ -79,8 +79,7 @@ function collect_projected_occupation_correlation(L, τ, times, sample_files, ou
     files = abspath.(sample_files)
     allunique(files) || error("Duplicate input files")
     model = AnyonModel(FibonacciAnyon(), L; pbc=true)
-    # shortcut: the existing exact Y implementation is dense; large L needs an MPO implementation.
-    Y = topological_charge_operator(model)
+    Y = topological_charge_map(model)
     sites = collect(1:L)
     seeds = Int[]
     source_periods = 0

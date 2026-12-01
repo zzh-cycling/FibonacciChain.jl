@@ -602,7 +602,7 @@ function _normalized_hybrid_sector_state(
     norm2 = real(dot(ψ, ψ))
     norm2 > 0 || error("$label initial state has zero norm")
     ψ ./= sqrt(norm2)
-    Y = topological_charge_operator(model)
+    Y = topological_charge_map(model)
     y = real(dot(ψ, Y * ψ))
     isapprox(y, expected_y; atol = 1e-8, rtol = 1e-8) || error(
         "$label initial state is not in the requested topological sector: ⟨Y⟩=$y",

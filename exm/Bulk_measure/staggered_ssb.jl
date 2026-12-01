@@ -119,7 +119,7 @@ function simulate_staggered_ssb(
 
     joint_state = vec(states)
     final_observables = if compute_final_observables
-        Y = topological_charge_operator(model)
+        Y = topological_charge_map(model)
         result = _staggered_final_observables(model, joint_state, Y)
         (; (key => value for (key, value) in pairs(result) if key != :reference_weights)...)
     else
@@ -228,7 +228,7 @@ function staggered_projected_occupation_correlation(
     norm_squared = sum(abs2, state)
     all(isfinite, state) && isfinite(norm_squared) && norm_squared > 0 ||
         throw(ArgumentError("Invalid trajectory state"))
-    Y = isnothing(Y) ? topological_charge_operator(model) : Y
+    Y = isnothing(Y) ? topological_charge_map(model) : Y
     size(Y) == (dimension, dimension) || throw(DimensionMismatch("Invalid Y matrix"))
     occupations = [Float64(path[L-site+1]) for path in basis, site in sites]
     states = reshape(state, dimension, :)
@@ -319,18 +319,12 @@ function staggered_lyapunov_spectrum(
     basis = anyon_basis(model)
     l = length(basis)
 
-    P = nothing
-    Y = nothing
-    y_eigenvalue = NaN
-    sector_dimension = l
-    if sector != :all
-        ϕ = (1 + √5) / 2
-        y_eigenvalue = sector == :trivial ? ϕ : -inv(ϕ)
-        y_other = sector == :trivial ? -inv(ϕ) : ϕ
-        Y = topological_charge_operator(model)
-        P = Symmetric((Y - y_other * I(l)) / (y_eigenvalue - y_other))
-        sector_dimension = round(Int, tr(P))
-    end
+    ϕ = (1 + √5) / 2
+    y_eigenvalue = sector == :trivial ? ϕ : -inv(ϕ)
+    y_other = sector == :trivial ? -inv(ϕ) : ϕ
+    sector_dimension = sector == :all ? l : topological_sector_dimension(model, sector)
+    Y = sector == :all ? nothing : topological_charge_map(model)
+    project_frame(states, y_states) = (y_states .- y_other .* states) ./ (y_eigenvalue - y_other)
     1 <= n_states <= sector_dimension || throw(ArgumentError(
         "n_states must be between 1 and the $sector sector dimension $sector_dimension",
     ))
@@ -339,7 +333,7 @@ function staggered_lyapunov_spectrum(
     # A generic frame avoids the missing support of coordinate basis vectors.
     rng = MersenneTwister(seed)
     states = randn(rng, Float64, l, k)
-    factor = qr(P === nothing ? states : P * states)
+    factor = qr(Y === nothing ? states : project_frame(states, Y * states))
     minimum(abs.(diag(factor.R))) > 100eps(Float64) || error(
         "the random frame is rank deficient after $sector projection; try another seed",
     )
@@ -392,9 +386,10 @@ function staggered_lyapunov_spectrum(
             k_now == 0 && break
         end
         numerical_rank[step] = k_now
-        if P !== nothing && k_now > 0
-            sector_leakage[step] = norm(Y * states - y_eigenvalue * states) / norm(states)
-            factor = qr(P * states)
+        if Y !== nothing && k_now > 0
+            y_states = Y * states
+            sector_leakage[step] = norm(y_states - y_eigenvalue * states) / norm(states)
+            factor = qr(project_frame(states, y_states))
             stretches = abs.(diag(factor.R))
             minimum(stretches) > 100eps(Float64) ||
                 error("Numerical sector projection breakdown at period $step")
@@ -469,7 +464,7 @@ function simulate_staggered_sector_lyapunov(
     ϕ = (1 + √5) / 2
     y_eigenvalue = sector == :trivial ? ϕ : -inv(ϕ)
     y_other = sector == :trivial ? -inv(ϕ) : ϕ
-    Y = topological_charge_operator(model)
+    Y = topological_charge_map(model)
     state = (Y * initial_state .- y_other .* initial_state) ./ (y_eigenvalue - y_other)
     state_norm = norm(state)
     state_norm > 1e-14 || error("The all-τ path has zero weight in the $sector sector")

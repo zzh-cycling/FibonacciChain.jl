@@ -314,7 +314,7 @@ const BULK_MEASURE_CONFIG = joinpath(@__DIR__, "config.jl")
         dynamics_model = fib_model(L)
         initial_model = initial_cft_model(spec, L)
         initial_state, initial_energy = initial_cft_exact(initial_model, spec)
-        Y = topological_charge_operator(initial_model)
+        Y = topological_charge_map(initial_model)
         initial_y_expectation =
             real(dot(initial_state, Y * initial_state)) /
             real(dot(initial_state, initial_state))

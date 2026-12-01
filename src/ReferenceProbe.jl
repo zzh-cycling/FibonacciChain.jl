@@ -1007,7 +1007,7 @@ function topological_charge_sharpening(
     ϕ = (1 + √5) / 2
     y₁ = ϕ
     yτ = -inv(ϕ)
-    Ystate = topological_charge_operator(model) * normalized_state
+    Ystate = topological_charge_map(model) * normalized_state
     state_y₁ = (Ystate .- yτ .* normalized_state) ./ (y₁ - yτ)
     state_yτ = (y₁ .* normalized_state .- Ystate) ./ (y₁ - yτ)
 

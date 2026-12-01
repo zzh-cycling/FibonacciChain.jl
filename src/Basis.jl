@@ -365,6 +365,7 @@ end
     topological_charge_operator(model::AnyonModel{AT},) where {AT<:FibonacciAnyon}
 
 Compute the topological charge operator matrix for Fibonacci anyon model.
+For matrix-vector products without a full matrix, use [`topological_charge_map`](@ref).
 
 # Arguments
 - `model::AnyonModel{FibonacciAnyon}`: Fibonacci anyon model
@@ -395,6 +396,151 @@ function topological_charge_operator(
     Ymatrix=[Fsymmetry_coef(model, bra, ket) for bra in basis, ket in basis]
 
     return Ymatrix
+end
+
+"""
+    topological_sector_dimension(model::AnyonModel{FibonacciAnyon}, sector::Symbol)
+
+Return the dimension of the `:trivial` (y=1) or `:tau` (y=τ) sector for a periodic
+Fibonacci chain with at least two sites. The dimensions are the fusion
+multiplicities F_{N-1} and F_{N+1}, respectively, with F_0=0 and F_1=1.
+
+```jldoctest
+julia> using FibonacciChain
+
+julia> model = AnyonModel(FibonacciAnyon(), 8; pbc=true);
+
+julia> (topological_sector_dimension(model, :trivial), topological_sector_dimension(model, :tau))
+(13, 34)
+```
+"""
+function topological_sector_dimension(model::AnyonModel{FibonacciAnyon}, sector::Symbol)
+    model.pbc && model.N >= 2 ||
+        throw(ArgumentError("Topological sectors require a periodic Fibonacci chain with at least two sites"))
+    sector in (:trivial, :tau) ||
+        throw(ArgumentError("sector must be :trivial (y=1) or :tau (y=τ), got $sector"))
+    index = sector == :trivial ? model.N - 1 : model.N + 1
+    previous, current = 0, 1
+    for _ in 2:index
+        previous, current = current, Base.Checked.checked_add(previous, current)
+    end
+    return current
+end
+
+struct TopologicalChargeMap
+    locations::Vector{Int}
+    left_kernel::Matrix{Float64}
+    right_kernel::Matrix{Float64}
+    left_groups::Vector{UnitRange{Int}}
+    right_groups::Vector{UnitRange{Int}}
+    boundary::Matrix{Float64}
+end
+
+Base.size(Y::TopologicalChargeMap) = (length(Y.locations), length(Y.locations))
+Base.size(Y::TopologicalChargeMap, d::Integer) =
+    d > 0 ? (d <= 2 ? length(Y.locations) : 1) : throw(ArgumentError("Invalid dimension $d"))
+Base.eltype(::TopologicalChargeMap) = Float64
+
+_charge_path_bit(path, bit) = (path >> bit) & 1
+_charge_path_signature(path, n) = 1 + 2 * _charge_path_bit(path, n - 1) + _charge_path_bit(path, 0)
+
+function _charge_half_kernel(paths, n)
+    bit = _charge_path_bit
+    return [
+        prod((_Fibonacci_Fsymbol(bit(a, j), bit(b, j - 1), bit(a, j - 1), bit(b, j))
+              for j in 1:(n-1)); init = 1.0)
+        for a in paths, b in paths
+    ]
+end
+
+function _charge_half_groups(paths, n)
+    signatures = [_charge_path_signature(path, n) for path in paths]
+    return [searchsortedfirst(signatures, s):searchsortedlast(signatures, s) for s in 1:4]
+end
+
+"""
+    topological_charge_map(model::AnyonModel{FibonacciAnyon})
+
+Return the action of [`topological_charge_operator`](@ref) without forming its
+full matrix. Supports `Y * state` and `Y * states` with states stored in columns
+in [`anyon_basis`](@ref) order. Works with periodic and open boundaries.
+The one-site case uses the dense operator.
+
+```jldoctest
+julia> using FibonacciChain, LinearAlgebra
+
+julia> model = AnyonModel(FibonacciAnyon(), 8; pbc=true);
+
+julia> ψ = normalize!(ones(length(anyon_basis(model))));
+
+julia> topological_charge_map(model) * ψ ≈ topological_charge_operator(model) * ψ
+true
+```
+"""
+function topological_charge_map(model::AnyonModel{FibonacciAnyon})
+    model.N < 2 && return topological_charge_operator(model)
+    n_right = model.N ÷ 2
+    n_left = model.N - n_right
+    basis = Int.(anyon_basis(model))
+    mask = (1 << n_right) - 1
+    left_paths = sort!(unique(basis .>> n_right); by = p -> (_charge_path_signature(p, n_left), p))
+    right_paths = sort!(unique(basis .& mask); by = p -> (_charge_path_signature(p, n_right), p))
+    left_index = Dict(p => i for (i, p) in enumerate(left_paths))
+    right_index = Dict(p => i for (i, p) in enumerate(right_paths))
+    locations = [left_index[p >> n_right] + length(left_paths) * (right_index[p & mask] - 1)
+                 for p in basis]
+
+    left_kernel = _charge_half_kernel(left_paths, n_left)
+    same_half = n_left == n_right && left_paths == right_paths
+    right_kernel = same_half ? left_kernel : _charge_half_kernel(right_paths, n_right)
+    left_groups = _charge_half_groups(left_paths, n_left)
+    right_groups = same_half ? left_groups : _charge_half_groups(right_paths, n_right)
+
+    # Here a and b label the left bra and ket endpoints, and c and d the right endpoints.
+    # Each half contributes its internal F-symbols. PBC adds the right-to-left bond.
+    boundary = reshape([
+        _Fibonacci_Fsymbol((a - 1) & 1, (d - 1) >> 1, (c - 1) >> 1, (b - 1) & 1)
+        for a in 1:4, b in 1:4, c in 1:4, d in 1:4
+    ], 16, 16)
+    model.pbc && (boundary = boundary .* transpose(boundary))
+    return TopologicalChargeMap(locations, left_kernel, right_kernel, left_groups, right_groups, boundary)
+end
+
+function Base.:*(Y::TopologicalChargeMap, x::AbstractVector)
+    length(x) == size(Y, 2) || throw(DimensionMismatch("State length does not match Y"))
+    state = zeros(promote_type(eltype(Y), eltype(x)), size(Y.left_kernel, 1), size(Y.right_kernel, 1))
+    # Zero padding excludes pairs of half paths that violate the full-chain constraints.
+    state[Y.locations] = x
+    output = zero(state)
+    for (a, rows) in enumerate(Y.left_groups)
+        isempty(rows) && continue
+        left = zeros(eltype(state), length(rows), size(state, 2))
+        for (b, input_rows) in enumerate(Y.left_groups), (c, cols) in enumerate(Y.right_groups)
+            (isempty(input_rows) || isempty(cols)) && continue
+            left_kernel = @view Y.left_kernel[rows, input_rows]
+            fill!(left, 0)
+            for (d, input_cols) in enumerate(Y.right_groups)
+                weight = Y.boundary[a + 4(b - 1), c + 4(d - 1)]
+                (iszero(weight) || isempty(input_cols)) && continue
+                mul!(view(left, :, input_cols), left_kernel, view(state, input_rows, input_cols), weight, 0)
+            end
+            mul!(view(output, rows, cols), left, transpose(view(Y.right_kernel, cols, :)), 1, 1)
+        end
+    end
+    return output[Y.locations]
+end
+
+# The kernels are real. Apply them separately to the two components to use real BLAS.
+Base.:*(Y::TopologicalChargeMap, x::AbstractVector{<:Complex}) =
+    complex.(Y * real.(x), Y * imag.(x))
+
+function Base.:*(Y::TopologicalChargeMap, x::AbstractMatrix)
+    size(x, 1) == size(Y, 2) || throw(DimensionMismatch("State length does not match Y"))
+    output = Matrix{promote_type(eltype(Y), eltype(x))}(undef, size(Y, 1), size(x, 2))
+    for (column, state) in enumerate(eachcol(x))
+        output[:, column] = Y * state
+    end
+    return output
 end
 
 function _kramers_wannier_sign(bra::T, ket::T) where {N,T<:BitStr{N}}
