@@ -1,15 +1,16 @@
 # Reference-qubit correlations and anisotropy
 
-`Born_OBF/corr_calculate.jl` and `HybridEvolution/corr_calculate.jl` use the shared
-exact-state implementation in `reference_correlations.jl`. They implement the
-reference-copy probe used by `Bulk_measure/corr_calculate.jl`, with model-specific
-layer schedules and fresh conditional Born sampling after probe insertion.
+`Born_OBF/corr_calculate.jl`, `HybridEvolution/corr_calculate.jl`, and
+`Bulk_measure/staggered_corr_calculate.jl` use the shared ensemble and alpha
+implementation in `reference_correlations.jl`. They implement the reference-copy
+probe used by `Bulk_measure/corr_calculate.jl`, with model-specific layer schedules
+and fresh conditional Born sampling after probe insertion.
 
 ## Protocol
 
 Start from the existing circuit initial state: the uniform `|+>` product state
-for OBF, or the all-zero coherent fusion path for Fibonacci hybrid circuits.
-Evolve `warmup` complete periods. For a spatial sample (`separation=0`), copy
+for OBF, or the all-zero coherent fusion path for Fibonacci hybrid and staggered
+circuits. Evolve `warmup` complete periods. For a spatial sample (`separation=0`), copy
 sites `1` and `L/2+1` into two references at that boundary. For a temporal sample,
 copy site `L/2+1` twice, separated by `separation` complete periods. Evolve another
 `final_periods` after the second insertion, then compute
@@ -25,8 +26,9 @@ passive. The Born probability is the sum over all reference branches, and the
 same sampled Kraus operator acts on every branch. Normalizing or sampling each
 branch independently would give a different circuit.
 
-A period has **14 layers for OBF** and **2 layers for Fibonacci hybrid**. All
-insertions occur at period boundaries. OBF uses the existing coupling-dependent
+A period has **14 layers for OBF** and **2 layers for Fibonacci hybrid and
+two-layer staggered circuits**. Staggered periods measure odd sites at `lambda_odd`,
+then even sites at `lambda_even`. All insertions occur at period boundaries. OBF uses the existing coupling-dependent
 `XZZ`, `ZZX`, `X`, and `ZZ` schedule, including the `lambda >= 10` convention in
 `Born_OBF/config.jl`. Hybrid uses projective measurements with probability `p`
 and independent uniform unitary angles otherwise. The callable hybrid wrapper
@@ -40,11 +42,14 @@ From the package root, small smoke runs are:
 ```sh
 julia --project=. exm/Born_OBF/corr_calculate.jl 6 0.4 7 6 6 1,2,3,4 1 10 tmp/obf_reference_scan
 julia --project=. exm/HybridEvolution/corr_calculate.jl 8 0.5 8 8 1,2,3,4 1 10 tmp/hybrid_reference_scan
+julia --project=. exm/Bulk_measure/staggered_corr_calculate.jl 6 0.7 0.2 6 6 1,2,3,4 1 10 tmp/staggered_reference_scan
 ```
 
 OBF arguments are `L lambda tau_idx warmup final_periods dt_csv seed_start
 seed_end output_dir`; hybrid arguments omit `lambda tau_idx` and instead take
-`p` after `L`. Times are integer periods, **not multiples of L**. The temporal
+`p` after `L`. Staggered arguments are `L lambda_even lambda_odd warmup
+final_periods dt_csv seed_start seed_end output_dir`. Times are integer periods,
+**not multiples of L**. The temporal
 list must be sorted, unique, and positive; the spatial sample is added
 separately. At least two seeds are required for SEM. Use a new output directory;
 existing data are never overwritten. These example sizes/times/sample counts
@@ -52,8 +57,10 @@ are not convergence recommendations. Production outputs belong under
 `exm/data/OBF/` or `exm/data/HybridEvolution/`.
 
 Each `dt*_seed*.jld2` stores probe geometry, initialization, circuit parameters,
-reference entropies, MI, `active_mask`, `measurement_mask`, `outcomes`,
-`unitary_angles`, and layer-wise negative log Born probabilities. Inactive OBF
+reference entropies, MI, the measurement record, and layer-wise negative log Born
+probabilities. OBF and hybrid records contain `active_mask`, `measurement_mask`,
+`outcomes`, and (for hybrid circuits) `unitary_angles`; staggered records contain
+`samples`. Inactive OBF
 columns have `active_mask=false`: they are neither unitary gates nor measurement
 outcomes. Angles are only defined at active unitary locations. The full record
 includes warmup. `averaged.jld2` stores paired seeds, raw MI arrays, means, SEM,

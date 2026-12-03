@@ -268,6 +268,88 @@ function simulate_staggered_ssb(
 end
 
 """
+    staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
+        warmup, final_periods, record=nothing, gate_cache=StaggeredGateCache(L))
+
+Two-reference mutual information in the staggered circuit, starting from the
+all-zero fusion path. Insert R1 after `warmup` periods and R2 after
+`warmup + separation`; spatial probes use antipodal sites and temporal probes
+use site `L÷2+1` twice. Evolve `final_periods` after the second insertion.
+Pass a previous result as `record` to replay its measurement outcomes.
+"""
+staggered_reference_sample(L::Integer, λ_even::Real, λ_odd::Real, separation::Int, seed::Int; kwargs...) =
+    staggered_reference_sample(L, (λ_odd, λ_even), separation, seed; kwargs...)
+
+function staggered_reference_sample(
+    L::Integer,
+    λ_layers::Tuple{Vararg{Real}},
+    separation::Int,
+    seed::Int;
+    warmup::Int,
+    final_periods::Int,
+    record = nothing,
+    gate_cache::StaggeredGateCache = StaggeredGateCache(L),
+)
+    layer_sites = _staggered_layer_sites(L, λ_layers)
+    gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
+    min(warmup, separation, final_periods, seed) >= 0 ||
+        throw(ArgumentError("Times and seed must be nonnegative"))
+    n_layers = length(layer_sites)
+    total = warmup + separation + final_periods
+    record_size = (n_layers * total, L ÷ n_layers)
+    if record !== nothing
+        size(record.samples) == record_size ||
+            throw(DimensionMismatch("Record dimensions must be $record_size"))
+    end
+
+    model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
+    basis = anyon_basis(model)
+    dimension = length(basis)
+    initial_state = zeros(dimension)
+    initial_state[1] = 1
+    current = reshape(initial_state, dimension, 1)
+    buffer = similar(current)
+    rng = MersenneTwister(seed)
+    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    samples = falses(record_size)
+    sample_free_energy = zeros(n_layers * total)
+    fixed_samples = isnothing(record) ? nothing : record.samples
+    x1 = separation == 0 ? 1 : L ÷ 2 + 1
+    x2 = L ÷ 2 + 1
+
+    for time in 0:total
+        if time == warmup
+            current = reshape(add_reference_qubits(model, vec(current), x1), dimension, :)
+            buffer = similar(current)
+        end
+        if time == warmup + separation
+            current = reshape(add_reference_qubits(model, vec(current), x2), dimension, :)
+            buffer = similar(current)
+        end
+        time == total && break
+        for layer in eachindex(layer_sites)
+            index = n_layers * time + layer
+            current, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
+                current, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
+                samples, index, rng, fixed_samples)
+        end
+    end
+
+    state = vec(current)
+    s1 = ee(reference_rdm(model, [1], state))
+    s2 = ee(reference_rdm(model, [2], state))
+    s12 = ee(reference_rdm(model, [1, 2], state))
+    return (;
+        L=Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
+        seed, warmup, separation, final_periods, x1, x2,
+        layers_per_period=n_layers, insertion="copy", circuit="staggered",
+        enable_τ_eff=false, correlation=s1+s2-s12, reference_entropies=[s1, s2, s12],
+        state, samples, sample_free_energy, initial_state="all_zero_fusion_path",
+        sample_convention="true: suppressed vacuum channel; false: suppressed tau channel",
+    )
+end
+
+"""
     _staggered_final_observables(model, joint_state, Y)
 
 Final-state observables of a `simulate_staggered_ssb` joint state (system ⊗ one

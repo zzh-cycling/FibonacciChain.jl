@@ -60,6 +60,10 @@ Born sample or replay the periodic staggered circuit, applying the odd layer
 first. The reference basis is |0⟩ for y=1 and |1⟩ for y=τ. Outcome bits label
 the suppressed vacuum (true) or τ (false) channel, as in the exact code.
 Born probabilities are evaluated before truncating the selected branch.
+`outcomes` may be a complete record or a fixed prefix. A prefix is replayed while
+advancing the seed RNG, then continued with Born sampling. The optional
+`period_observer(period, reference_entropy, sector_probabilities, S_half)` inspects
+in-memory arrays without saving a state checkpoint.
 All observables are returned in memory. Occupation projections use twice the
 evolution bond-dimension cap. Compare bond dimensions and cutoffs before treating the trajectory as a converged large-system calculation.
 """
@@ -72,14 +76,16 @@ function simulate_staggered_ssb_mps(
     outcomes::Union{Nothing,BitMatrix}=nothing,
     cutoff::Float64=1e-12,
     maxdim::Int=128,
+    period_observer=nothing,
 )
     iseven(L) && L >= 4 || throw(ArgumentError("L must be even and at least 4"))
     t >= 0 || throw(ArgumentError("t must be nonnegative"))
     all(λ -> !isnan(λ) && λ >= 0, (λ_even, λ_odd)) ||
         throw(ArgumentError("layer strengths must be nonnegative"))
     maxdim >= 1 && cutoff >= 0 || throw(ArgumentError("invalid truncation settings"))
-    isnothing(outcomes) || size(outcomes) == (2t, L÷2) ||
-        throw(DimensionMismatch("outcomes must have size (2t,L÷2)"))
+    replay_layers = isnothing(outcomes) ? 0 : size(outcomes,1)
+    isnothing(outcomes) || (size(outcomes,2)==L÷2 && iseven(replay_layers) && replay_layers<=2t) ||
+        throw(DimensionMismatch("outcomes must contain at most 2t complete layers with L/2 events"))
     rng = MersenneTwister(seed)
     model = AnyonModel(FibonacciAnyon(), L; pbc=true)
     ψ, sites = initial_mps(L)
@@ -112,7 +118,7 @@ function simulate_staggered_ssb_mps(
             for layer in 1:2
                 index = 2(period-1) + layer
                 for (event, (site, op_false, op_true)) in enumerate(operators[layer])
-                    if isnothing(outcomes)
+                    if index > replay_layers
                         candidate = apply(op_false, joint; cutoff=0.0)
                         p_false = clamp(real(inner(candidate, candidate)), 0.0, 1.0)
                         suppressed_vacuum = rand(rng) < p_false
@@ -120,6 +126,8 @@ function simulate_staggered_ssb_mps(
                             candidate = apply(op_true, joint; cutoff=0.0)
                         end
                     else
+                        # Advance the original seed stream while replaying its fixed prefix.
+                        rand(rng)
                         suppressed_vacuum = outcomes[index,event]
                         candidate = apply(suppressed_vacuum ? op_false : op_true, joint; cutoff=0.0)
                     end
@@ -152,6 +160,7 @@ function simulate_staggered_ssb_mps(
             rmul!(branch, inv(sqrt(weight)))
             S_half[period+1,r] = ee_mps(branch, L÷2)
         end
+        isnothing(period_observer) || period_observer(period,reference_entropy,sector_probabilities,S_half)
     end
 
     free_energy = vcat(0.0, cumsum(sample_free_energy[1:2:end] + sample_free_energy[2:2:end]))

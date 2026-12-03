@@ -1135,6 +1135,44 @@ end
     @test_throws ArgumentError simulate_staggered_ssb(4, λ_even, -0.1, 8)
 end
 
+@testset "Staggered two-reference correlations" begin
+    L, λ_even, λ_odd = 4, 0.7, 0.2
+    warmup, separation, final_periods, seed = 2, 1, 2, 23
+    born = staggered_reference_sample(L, λ_even, λ_odd, separation, seed; warmup, final_periods)
+    replay = staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
+        warmup, final_periods, record = born)
+    @test born.state ≈ replay.state atol = 1e-12
+    @test born.correlation ≈ replay.correlation atol = 1e-12
+    @test born.samples == replay.samples
+    @test size(born.samples) == (2(warmup + separation + final_periods), L÷2)
+    @test (born.x1, born.x2) == (L÷2+1, L÷2+1)
+
+    model = AnyonModel(FibonacciAnyon(), L; pbc = true)
+    state = zeros(length(anyon_basis(model)))
+    state[1] = 1
+    total = warmup + separation + final_periods
+    for time in 0:total
+        time == warmup && (state = add_reference_qubits(model, state, L÷2+1))
+        time == warmup + separation && (state = add_reference_qubits(model, state, L÷2+1))
+        time == total && break
+        for layer in 1:2
+            index = 2time + layer
+            strength = layer == 1 ? λ_odd : λ_even
+            config = MeasureConfig(τ = strength, mode = :sample, t₂ = total, enable_τ_eff = false)
+            outcome = reference_boundary_evolution(model, state, config,
+                .!born.samples[index, :]; layer_idx = layer == 1 ? 2 : 1)
+            state = outcome.state
+        end
+    end
+    @test born.state ≈ state atol = 1e-12
+    s1, s2, s12 = [ee(reference_rdm(model, refs, state)) for refs in ([1], [2], [1, 2])]
+    @test born.correlation ≈ s1 + s2 - s12 atol = 1e-12
+
+    spatial = staggered_reference_sample(L, λ_even, λ_odd, 0, seed; warmup, final_periods)
+    @test (spatial.x1, spatial.x2) == (1, L÷2+1)
+    @test spatial.correlation >= -1e-12
+end
+
 @testset "Staggered cached measurement maps" begin
     L = 6
     model = AnyonModel(FibonacciAnyon(), L; pbc = true)
