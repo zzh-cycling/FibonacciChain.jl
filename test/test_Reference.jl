@@ -1135,6 +1135,22 @@ end
     @test_throws ArgumentError simulate_staggered_ssb(4, λ_even, -0.1, 8)
 end
 
+@testset "Staggered cached measurement maps" begin
+    L = 6
+    model = AnyonModel(FibonacciAnyon(), L; pbc = true)
+    basis = anyon_basis(model)
+    cache = StaggeredGateCache(L)
+    states = randn(MersenneTwister(7), length(basis), 5)
+    actual, expected = similar(states), similar(states)
+    for site in 1:L, strength in (0.0, 0.7, 1000.0), sign in (false, true)
+        gate = _staggered_gate_map(cache, basis, model, site, strength, sign)
+        FibonacciChain._measuremap_frame_impl!(expected, basis, model, strength, states, site, sign)
+        @test _apply_staggered_gate!(actual, states, gate) == expected
+        @test _staggered_gate_map(cache, basis, model, site, strength, sign) === gate
+    end
+    @test_throws ArgumentError simulate_staggered_ssb(8, 0.7, 0.2, 1; gate_cache = cache)
+end
+
 @testset "Staggered modulation by three" begin
     L, t = 6, 3
     λ_layers = (0.0, 0.31, 0.78)
@@ -1277,6 +1293,18 @@ end
     @test result.final_frame' * result.final_frame ≈ I atol = 1e-12
     @test result.numerical_rank == fill(dimension, 3)
     @test result.free_energy_spectrum == -result.lyapunov_exponents
+
+    # Multiple QR blocks within a period must preserve the ordered stretches.
+    finite_record = BitMatrix(rand(MersenneTwister(85), Bool, 40, 3))
+    for sector in (:all, :trivial, :tau)
+        kwargs = (; sector, n_states = 4, seed)
+        dense_qr = staggered_lyapunov_spectrum(6, 1.8, 1.1, finite_record;
+            kwargs..., qr_block_strength = 0)
+        block_qr = staggered_lyapunov_spectrum(6, 1.8, 1.1, finite_record; kwargs...)
+        @test block_qr.local_log_stretches ≈ dense_qr.local_log_stretches atol = 1e-10
+        @test block_qr.lyapunov_exponents ≈ dense_qr.lyapunov_exponents atol = 1e-11
+        @test block_qr.final_frame' * block_qr.final_frame ≈ I atol = 1e-12
+    end
 
     # A period can be numerically singular although every finite Kraus map is
     # invertible. λ=100 also exercises the native projective sentinel boundary.

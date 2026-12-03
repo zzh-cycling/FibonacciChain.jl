@@ -3,6 +3,72 @@ using JLD2
 using LinearAlgebra
 using Random
 
+struct _StaggeredGateMap
+    j2::Vector{Int}
+    w1::Vector{Float64}
+    w2::Vector{Float64}
+end
+
+"""
+    StaggeredGateCache(L)
+
+Cache Fibonacci measurement maps for a periodic chain of length `L`. Pass it
+as `gate_cache` to reuse the maps across trajectories and Lyapunov replays in
+the same process. Maps are built on first use and shared across frame columns.
+"""
+struct StaggeredGateCache
+    L::Int
+    maps::Dict{Tuple{Int,Float64,Bool},_StaggeredGateMap}
+    lock::ReentrantLock
+end
+
+StaggeredGateCache(L::Integer) = StaggeredGateCache(Int(L), Dict(), ReentrantLock())
+
+function _staggered_gate_map(cache, basis, model, site, strength, sign)
+    lock(cache.lock) do
+        get!(cache.maps, (site, strength, sign)) do
+            j2 = Vector{Int}(undef, length(basis))
+            w1, w2 = zeros(length(basis)), zeros(length(basis))
+            j2 .= eachindex(basis)
+            for i in eachindex(basis)
+                result = measure_basismap(model, strength, basis[i], site, sign)
+                w1[i] = result.w1
+                if !iszero(result.w2)
+                    target = searchsortedfirst(basis, result.s2)
+                    # A Fibonacci gate flips only the middle bit, so there is
+                    # at most one off-diagonal input per output basis state.
+                    j2[target], w2[target] = i, result.w2
+                end
+            end
+            return _StaggeredGateMap(j2, w1, w2)
+        end
+    end
+end
+
+function _apply_staggered_gate!(out, states, gate::_StaggeredGateMap)
+    (; j2, w1, w2) = gate
+    @inbounds for column in axes(states, 2), i in eachindex(j2)
+        out[i, column] = w1[i] * states[i, column] + w2[i] * states[j2[i], column]
+    end
+    return out
+end
+
+function _staggered_block_qr!(states, scratch, log_stretches)
+    factor = qr!(states)
+    for i in axes(states, 2)
+        stretch = abs(factor.factors[i,i])
+        isfinite(stretch) && stretch > 0 || error("Numerical QR breakdown in a finite-strength block")
+        log_stretches[i] += log(stretch)
+    end
+    # Apply the implicit Q to a thin identity, reusing the other frame buffer.
+    fill!(scratch, 0.0)
+    for i in axes(scratch, 2)
+        scratch[i,i] = 1.0
+    end
+    lmul!(factor.Q, scratch)
+    return scratch, states
+end
+
 function _staggered_reference_entropy!(reference_entropy, sector_probabilities, time, states)
     # The two columns have distinct Y eigenvalues, so their overlap vanishes.
     w₁ = sum(abs2, view(states, :, 1))
@@ -39,26 +105,48 @@ function _staggered_layer_metadata(λ_layers, layer_sites)
         time_unit="complete_three_layer_period", layer_order="mod3_1_2_0")
 end
 
-function _staggered_evolve_layer!(states, buffer, basis, model, strength, sites,
+function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, strength, sites,
     record, index, rng, samples)
+    if iszero(strength)
+        # Both outcomes are I/√2, so the normalized conditional state is unchanged.
+        for event in eachindex(sites)
+            record[index, event] = isnothing(samples) ? rand(rng) < 0.5 : samples[index, event]
+        end
+        return states, buffer, Float32(length(sites) * log(2))
+    end
     free_energy = 0.0
+    # At moderate finite strength, M_false + M_true is a scalar times I.
+    # Use the direct map near the projective limit to avoid cancellation.
+    complement_scale = strength <= 8 ? (1 + exp(-strength)) / sqrt(1 + exp(-2strength)) : 0.0
     for (event, site) in enumerate(sites)
+        use_complement = false
         if isnothing(samples)
-            FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site, false)
+            gate = _staggered_gate_map(gate_cache, basis, model, site, strength, false)
+            _apply_staggered_gate!(buffer, states, gate)
             p₀ = sum(abs2, buffer)
             suppressed_vacuum = rand(rng) < p₀
             probability = suppressed_vacuum ? p₀ : 1 - p₀
             if !suppressed_vacuum
-                FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site, true)
+                if complement_scale > 0
+                    use_complement = true
+                else
+                    gate = _staggered_gate_map(gate_cache, basis, model, site, strength, true)
+                    _apply_staggered_gate!(buffer, states, gate)
+                end
             end
         else
             suppressed_vacuum = samples[index, event]
-            FibonacciChain._measuremap_frame_impl!(buffer, basis, model, strength, states, site,
-                !suppressed_vacuum)
+            gate = _staggered_gate_map(gate_cache, basis, model, site, strength, !suppressed_vacuum)
+            _apply_staggered_gate!(buffer, states, gate)
             probability = sum(abs2, buffer)
         end
         probability > 0 && isfinite(probability) || error("Invalid branch at layer $index, site $site")
-        buffer .*= inv(sqrt(probability))
+        scale = inv(sqrt(probability))
+        if use_complement
+            @. buffer = (complement_scale * states - buffer) * scale
+        else
+            buffer .*= scale
+        end
         states, buffer = buffer, states
         record[index, event] = suppressed_vacuum
         free_energy -= log(probability)
@@ -69,7 +157,7 @@ end
 """
     simulate_staggered_ssb(L, λ_even, λ_odd, t; mode=:Born, seed=1,
         sign=true, samples=nothing, compute_final_observables=true, return_state=false,
-        period_observer=nothing)
+        period_observer=nothing, gate_cache=StaggeredGateCache(L))
     simulate_staggered_ssb(L, (λ₁, λ₂, λ₀), t; kwargs...)
 
 Prepare |0> Π1|00…0> + |1> Πτ|00…0> with the original sector weights.
@@ -92,6 +180,7 @@ scaling `final_subsystem_entropy`, Y expectations (`y_expectation` and
 to obtain the entropy dynamics and measurement record without evaluating the final observables.
 If supplied, `period_observer(t, state)` runs at t=0 and after each complete
 period. Treat the passed state as read-only and copy it if retaining it.
+Pass the same `gate_cache` to reuse measurement maps across calls at fixed L.
 """
 simulate_staggered_ssb(L::Integer, λ_even::Real, λ_odd::Real, t::Integer; kwargs...) =
     simulate_staggered_ssb(L, (λ_odd, λ_even), t; kwargs...)
@@ -107,8 +196,10 @@ function simulate_staggered_ssb(
     compute_final_observables::Bool = true,
     return_state::Bool = false,
     period_observer = nothing,
+    gate_cache::StaggeredGateCache = StaggeredGateCache(L),
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
+    gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
     n_layers = length(layer_sites)
     t >= 0 || throw(ArgumentError("t must be nonnegative"))
     mode ∈ (:Born, :sample) || throw(ArgumentError("mode must be :Born or :sample"))
@@ -145,7 +236,7 @@ function simulate_staggered_ssb(
         for layer in eachindex(layer_sites)
             index = n_layers*(step-1) + layer
             states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                states, buffer, basis, model, strengths[layer], layer_sites[layer],
+                states, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
                 record, index, rng, samples)
         end
         _staggered_reference_entropy!(reference_entropy, sector_probabilities, step+1, states)
@@ -292,7 +383,8 @@ staggered_projected_occupation_correlation(result::NamedTuple; kwargs...) =
 
 """
     staggered_lyapunov_spectrum(L, λ_even, λ_odd, samples;
-                               n_states=10, sector=:all, seed=0, rank_rtol=100eps(Float64))
+        n_states=10, sector=:all, seed=0, rank_rtol=100eps(Float64),
+        gate_cache=StaggeredGateCache(L), qr_block_strength=8.0)
     staggered_lyapunov_spectrum(L, (λ₁, λ₂, λ₀), samples; kwargs...)
 
 Running QR estimates along a measurement record from [`simulate_staggered_ssb`](@ref).
@@ -300,10 +392,12 @@ Each period uses the same layer order as the trajectory, with the physical Kraus
 normalization exp(-λ Π_i^s)/sqrt(1+exp(-2λ)). The record labels the suppressed
 channel, so its bits are complemented when calling the native measurement map.
 
-QR is performed after each local map, without sorting the frame. Finite strengths
-are split into factors of strength at most one, with the normalization corrected
-in the logarithmic stretches. Thus small nonzero directions are retained even
-when a whole period is very ill-conditioned. Time still counts complete periods.
+For finite strengths no larger than `qr_block_strength`, QR is performed on
+blocks of Kraus maps whose summed strength stays within that bound. Every
+period ends at a QR boundary. The bound limits the block condition number to
+at most `exp(qr_block_strength)`. Set it to zero to use QR after each local
+factor. Projective circuits and larger strengths also use the local-factor
+path, which subdivides finite strengths into factors of strength at most one.
 These are running QR estimates, not finite-time singular-value exponents.
 
 Only `λ=Inf` permits rank loss. Its numerical rank is determined from the singular
@@ -338,11 +432,16 @@ function staggered_lyapunov_spectrum(
     sector::Symbol = :all,
     seed::Integer = 0,
     rank_rtol::Real = 100eps(Float64),
+    gate_cache::StaggeredGateCache = StaggeredGateCache(L),
+    qr_block_strength::Real = 8.0,
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
+    gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
     n_layers = length(layer_sites)
     isfinite(rank_rtol) && 0 < rank_rtol < 1 ||
         throw(ArgumentError("rank_rtol must lie strictly between zero and one"))
+    0 <= qr_block_strength <= 8 || throw(ArgumentError("qr_block_strength must be in [0,8]"))
+    block_qr = qr_block_strength > 0 && maximum(λ_layers) <= qr_block_strength
     sector ∈ (:all, :trivial, :tau) ||
         throw(ArgumentError("sector must be :all, :trivial (y=1) or :tau (y=τ)"))
     D, n_cols = size(samples)
@@ -373,6 +472,7 @@ function staggered_lyapunov_spectrum(
         "the random frame is rank deficient after $sector projection; try another seed",
     )
     states = Matrix(factor.Q)[:, 1:k]
+    scratch = block_qr ? similar(states) : states
     local_log_stretches = fill(-Inf, k, periods)
     numerical_rank = zeros(Int, periods)
     sector_leakage = sector == :all ? Float64[] : fill(NaN, periods)
@@ -381,10 +481,26 @@ function staggered_lyapunov_spectrum(
         k_now = size(states, 2)
         k_now == 0 && break
         local_log_stretches[1:k_now, step] .= 0
+        block_strength = 0.0
+        log_stretches = view(local_log_stretches, 1:k_now, step)
         for (layer, λ) in enumerate(λ_layers)
             sites = layer_sites[layer]
             if λ == 0
                 local_log_stretches[1:k_now, step] .-= length(sites) * log(2) / 2
+                continue
+            end
+            if block_qr
+                for (column, site) in enumerate(sites)
+                    if block_strength + λ > qr_block_strength
+                        states, scratch = _staggered_block_qr!(states, scratch, log_stretches)
+                        block_strength = 0.0
+                    end
+                    sign = !samples[n_layers*(step-1)+layer, column]
+                    gate = _staggered_gate_map(gate_cache, basis, model, site, Float64(λ), sign)
+                    _apply_staggered_gate!(scratch, states, gate)
+                    states, scratch = scratch, states
+                    block_strength += λ
+                end
                 continue
             end
             # Subdivision keeps every finite local factor well-conditioned and
@@ -393,32 +509,37 @@ function staggered_lyapunov_spectrum(
             δ = isinf(λ) ? 1000.0 : Float64(λ / n_substeps)
             correction = isinf(λ) ? 0.0 :
                 (log1p(exp(-2δ)) - log1p(exp(-2λ)) / n_substeps) / 2
-            for (column, site) in enumerate(sites), _ in 1:n_substeps
-                propagated = similar(states)
-                FibonacciChain._measuremap_frame_impl!(
-                    propagated, basis, model, δ, states, site,
-                    !samples[n_layers*(step-1)+layer, column],
-                )
-                if isinf(λ)
-                    # SVD determines rank only; rotating/sorting the QR flag
-                    # would invalidate accumulated directional stretches.
-                    retained = count(>(rank_rtol), svdvals(propagated))
-                    local_log_stretches[retained+1:k_now, step] .= -Inf
-                    k_now = retained
-                    states = propagated[:, 1:k_now]
-                    k_now == 0 && break
+            for (column, site) in enumerate(sites)
+                sign = !samples[n_layers*(step-1)+layer, column]
+                gate = _staggered_gate_map(gate_cache, basis, model, site, δ, sign)
+                for _ in 1:n_substeps
+                    propagated = similar(states)
+                    _apply_staggered_gate!(propagated, states, gate)
+                    if isinf(λ)
+                        # SVD determines rank only; rotating/sorting the QR flag
+                        # would invalidate accumulated directional stretches.
+                        retained = count(>(rank_rtol), svdvals(propagated))
+                        local_log_stretches[retained+1:k_now, step] .= -Inf
+                        k_now = retained
+                        states = propagated[:, 1:k_now]
+                        k_now == 0 && break
+                    end
+                    factor = qr(propagated[:, 1:k_now])
+                    stretches = abs.(diag(factor.R))
+                    all(isfinite, stretches) && minimum(stretches) > 0 ||
+                        error("Numerical QR breakdown at period $step, site $site")
+                    if isinf(λ) && minimum(stretches) <= rank_rtol
+                        error("Unresolved leading QR flag at period $step, site $site; increase precision or check rank_rtol")
+                    end
+                    local_log_stretches[1:k_now, step] .+= log.(stretches) .+ correction
+                    states = Matrix(factor.Q)[:, 1:k_now]
                 end
-                factor = qr(propagated[:, 1:k_now])
-                stretches = abs.(diag(factor.R))
-                all(isfinite, stretches) && minimum(stretches) > 0 ||
-                    error("Numerical QR breakdown at period $step, site $site")
-                if isinf(λ) && minimum(stretches) <= rank_rtol
-                    error("Unresolved leading QR flag at period $step, site $site; increase precision or check rank_rtol")
-                end
-                local_log_stretches[1:k_now, step] .+= log.(stretches) .+ correction
-                states = Matrix(factor.Q)[:, 1:k_now]
+                k_now == 0 && break
             end
             k_now == 0 && break
+        end
+        if block_strength > 0
+            states, scratch = _staggered_block_qr!(states, scratch, log_stretches)
         end
         numerical_rank[step] = k_now
         if Y !== nothing && k_now > 0
@@ -441,7 +562,7 @@ function staggered_lyapunov_spectrum(
         free_energy_spectrum = -lyapunov_exponents,
         numerical_rank, rank_rtol = Float64(rank_rtol),
         frame_seed = Int(seed),
-        method = "running_QR_estimates_per_local_factor",
+        method = block_qr ? "running_QR_estimates_per_bounded_block" : "running_QR_estimates_per_local_factor",
         missing_value_convention = "-Inf: projective numerical rank loss; NaN is not a collapsed direction",
         sector, sector_dimension, sector_leakage, final_frame = states,
     )
@@ -461,7 +582,7 @@ end
 """
     simulate_staggered_sector_lyapunov(L, λ_even, λ_odd, t;
         sector=:trivial, n_states=10, trajectory_seed=1, seed=0,
-        rank_rtol=100eps(Float64))
+        rank_rtol=100eps(Float64), gate_cache=StaggeredGateCache(L), qr_block_strength=8.0)
     simulate_staggered_sector_lyapunov(L, (λ₁, λ₂, λ₀), t; kwargs...)
 
 Generate a Born trajectory from the normalized projection of the all-τ fusion
@@ -487,8 +608,11 @@ function simulate_staggered_sector_lyapunov(
     trajectory_seed::Integer = 1,
     seed::Integer = 0,
     rank_rtol::Real = 100eps(Float64),
+    gate_cache::StaggeredGateCache = StaggeredGateCache(L),
+    qr_block_strength::Real = 8.0,
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
+    gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
     n_layers = length(layer_sites)
     t >= 1 || throw(ArgumentError("t must be positive"))
     sector ∈ (:trivial, :tau) ||
@@ -518,7 +642,7 @@ function simulate_staggered_sector_lyapunov(
         for layer in eachindex(layer_sites)
             index = n_layers*(step-1) + layer
             states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                states, buffer, basis, model, strengths[layer], layer_sites[layer],
+                states, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
                 samples, index, rng, nothing)
         end
         state = vec(states)
@@ -527,7 +651,7 @@ function simulate_staggered_sector_lyapunov(
 
     spectrum = staggered_lyapunov_spectrum(
         L, λ_layers, samples;
-        n_states, sector, seed, rank_rtol,
+        n_states, sector, seed, rank_rtol, gate_cache, qr_block_strength,
     )
     maximum(abs.(y_expectation_values .- y_eigenvalue)) < 1e-5 ||
         error("the Born trajectory left the $sector sector")
@@ -571,11 +695,12 @@ if abspath(PROGRAM_FILE) == @__FILE__
         "L$L", parameter_dir, "t$t", "trajectory_seed$seed.jld2",
     ))
     ispath(output) && error("Output already exists: $output")
+    gate_cache = StaggeredGateCache(L)
     result = simulate_staggered_ssb(L, λ_layers, t; mode, seed, sign,
-        compute_final_observables = !entropy_only)
+        compute_final_observables = !entropy_only, gate_cache)
     if !entropy_only
         n_states = min(10, length(anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc = true))))
-        spectrum = staggered_lyapunov_spectrum(result; n_states = n_states)
+        spectrum = staggered_lyapunov_spectrum(result; n_states = n_states, gate_cache)
         result = (; result...,
             n_states,
             local_log_stretches = spectrum.local_log_stretches,
