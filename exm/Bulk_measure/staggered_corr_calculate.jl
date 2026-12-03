@@ -1,6 +1,43 @@
 include("staggered_ssb.jl")
 include("../reference_correlations.jl")
 
+function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_periods,
+    separations, seeds, output; bootstrap_samples::Int = 1000,
+)
+    seeds = collect(seeds)
+    separations = collect(separations)
+    length(seeds) >= 2 && allunique(seeds) || error("Use at least two distinct seeds")
+    !isempty(separations) && all(>(0), separations) && issorted(separations) &&
+        allunique(separations) || error("Use sorted unique positive temporal separations")
+    ispath(output) && error("Output already exists: $output; use a new directory")
+    mkpath(output)
+    all_separations = [0; separations]
+    spatial = zeros(length(seeds))
+    temporal = zeros(length(seeds), length(separations))
+    gate_cache = StaggeredGateCache(L)
+    save_lock = ReentrantLock()
+    Threads.@threads :dynamic for i in eachindex(seeds)
+        seed = seeds[i]
+        warmup_data = staggered_reference_warmup(L, λ_even, λ_odd, warmup, seed; gate_cache)
+        for (j, separation) in enumerate(all_separations)
+            result = staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
+                warmup, final_periods, warmup_data, gate_cache)
+            j == 1 ? (spatial[i] = result.correlation) : (temporal[i, j-1] = result.correlation)
+            saved = (; (key => value for (key, value) in pairs(result) if key != :state)...)
+            path = joinpath(output, "dt$(separation)_seed$(seed).jld2")
+            lock(save_lock) do
+                jldsave(path; saved...)
+            end
+            result = nothing
+            saved = nothing
+        end
+        println("Completed seed $seed ($(i)/$(length(seeds)))")
+    end
+    summary = reference_correlation_summary(L, separations, spatial, temporal; bootstrap_samples)
+    jldsave(joinpath(output, "averaged.jld2"); seeds, summary...)
+    return summary
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__
     length(ARGS) == 9 || error("Usage: julia --project=. exm/Bulk_measure/staggered_corr_calculate.jl L lambda_even lambda_odd warmup final_periods dt_csv seed_start seed_end output_dir")
     L = parse(Int, ARGS[1])
@@ -8,9 +45,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     warmup, final_periods = parse.(Int, ARGS[4:5])
     separations = parse.(Int, split(ARGS[6], ','))
     seeds = parse(Int, ARGS[7]):parse(Int, ARGS[8])
-    gate_cache = StaggeredGateCache(L)
-    generate = (dt, seed) -> staggered_reference_sample(L, λ_even, λ_odd, dt, seed;
-        warmup, final_periods, gate_cache)
-    result = run_reference_correlation_scan(generate, L, separations, seeds, ARGS[9])
+    result = run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_periods,
+        separations, seeds, ARGS[9])
     println("alpha = $(result.alpha), bootstrap SEM = $(result.alpha_sem)")
 end

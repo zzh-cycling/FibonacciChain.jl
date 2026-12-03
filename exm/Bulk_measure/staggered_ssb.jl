@@ -106,7 +106,7 @@ function _staggered_layer_metadata(λ_layers, layer_sites)
 end
 
 function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, strength, sites,
-    record, index, rng, samples)
+    record, index, rng, samples, layer_gates = nothing)
     if iszero(strength)
         # Both outcomes are I/√2, so the normalized conditional state is unchanged.
         for event in eachindex(sites)
@@ -121,7 +121,9 @@ function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, stre
     for (event, site) in enumerate(sites)
         use_complement = false
         if isnothing(samples)
-            gate = _staggered_gate_map(gate_cache, basis, model, site, strength, false)
+            gate = isnothing(layer_gates) ?
+                _staggered_gate_map(gate_cache, basis, model, site, strength, false) :
+                layer_gates[1][event]
             _apply_staggered_gate!(buffer, states, gate)
             p₀ = sum(abs2, buffer)
             suppressed_vacuum = rand(rng) < p₀
@@ -130,13 +132,17 @@ function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, stre
                 if complement_scale > 0
                     use_complement = true
                 else
-                    gate = _staggered_gate_map(gate_cache, basis, model, site, strength, true)
+                    gate = isnothing(layer_gates) ?
+                        _staggered_gate_map(gate_cache, basis, model, site, strength, true) :
+                        layer_gates[2][event]
                     _apply_staggered_gate!(buffer, states, gate)
                 end
             end
         else
             suppressed_vacuum = samples[index, event]
-            gate = _staggered_gate_map(gate_cache, basis, model, site, strength, !suppressed_vacuum)
+            gate = isnothing(layer_gates) ?
+                _staggered_gate_map(gate_cache, basis, model, site, strength, !suppressed_vacuum) :
+                layer_gates[suppressed_vacuum ? 1 : 2][event]
             _apply_staggered_gate!(buffer, states, gate)
             probability = sum(abs2, buffer)
         end
@@ -268,14 +274,74 @@ function simulate_staggered_ssb(
 end
 
 """
+    staggered_reference_warmup(L, λ_even, λ_odd, warmup, seed;
+        samples=nothing, gate_cache=StaggeredGateCache(L))
+
+Evolve the physical all-zero state before reference insertion. The returned state,
+measurement prefix, and RNG can be shared by [`staggered_reference_sample`](@ref)
+at every temporal separation. `samples` optionally supplies a fixed record prefix.
+"""
+staggered_reference_warmup(L::Integer, λ_even::Real, λ_odd::Real, warmup::Int, seed::Int; kwargs...) =
+    staggered_reference_warmup(L, (λ_odd, λ_even), warmup, seed; kwargs...)
+
+function staggered_reference_warmup(
+    L::Integer,
+    λ_layers::Tuple{Vararg{Real}},
+    warmup::Int,
+    seed::Int;
+    samples = nothing,
+    gate_cache::StaggeredGateCache = StaggeredGateCache(L),
+)
+    layer_sites = _staggered_layer_sites(L, λ_layers)
+    gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
+    min(warmup, seed) >= 0 || throw(ArgumentError("Times and seed must be nonnegative"))
+    n_layers = length(layer_sites)
+    record_size = (n_layers * warmup, L ÷ n_layers)
+    if samples !== nothing
+        size(samples, 2) == record_size[2] && size(samples, 1) >= record_size[1] ||
+            throw(DimensionMismatch("Record must contain at least $record_size"))
+    end
+
+    model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
+    basis = anyon_basis(model)
+    initial_state = zeros(length(basis))
+    initial_state[1] = 1
+    current = reshape(initial_state, length(basis), 1)
+    buffer = similar(current)
+    rng = MersenneTwister(seed)
+    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    gates = map(strengths, layer_sites) do strength, sites
+        iszero(strength) && return nothing
+        return ntuple(sign -> [
+            _staggered_gate_map(gate_cache, basis, model, site, strength, sign == 2)
+            for site in sites
+        ], 2)
+    end
+    record = falses(record_size)
+    sample_free_energy = zeros(n_layers * warmup)
+    for time in 0:warmup-1, layer in eachindex(layer_sites)
+        index = n_layers * time + layer
+        current, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
+            current, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
+            record, index, rng, samples, gates[layer])
+    end
+    return (;
+        L=Int(L), λ_layers=map(Float64, λ_layers), warmup, seed,
+        state=vec(current), samples=record, sample_free_energy, rng, strengths, gates,
+    )
+end
+
+"""
     staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
-        warmup, final_periods, record=nothing, gate_cache=StaggeredGateCache(L))
+        warmup, final_periods, record=nothing, warmup_data=nothing,
+        gate_cache=StaggeredGateCache(L))
 
 Two-reference mutual information in the staggered circuit, starting from the
 all-zero fusion path. Insert R1 after `warmup` periods and R2 after
 `warmup + separation`; spatial probes use antipodal sites and temporal probes
 use site `L÷2+1` twice. Evolve `final_periods` after the second insertion.
-Pass a previous result as `record` to replay its measurement outcomes.
+Pass a previous result as `record` to replay its measurement outcomes. A shared
+[`staggered_reference_warmup`](@ref) result avoids recomputing the same prefix.
 """
 staggered_reference_sample(L::Integer, λ_even::Real, λ_odd::Real, separation::Int, seed::Int; kwargs...) =
     staggered_reference_sample(L, (λ_odd, λ_even), separation, seed; kwargs...)
@@ -288,12 +354,15 @@ function staggered_reference_sample(
     warmup::Int,
     final_periods::Int,
     record = nothing,
+    warmup_data = nothing,
     gate_cache::StaggeredGateCache = StaggeredGateCache(L),
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
     gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
     min(warmup, separation, final_periods, seed) >= 0 ||
         throw(ArgumentError("Times and seed must be nonnegative"))
+    record !== nothing && warmup_data !== nothing &&
+        throw(ArgumentError("Pass either record or warmup_data, not both"))
     n_layers = length(layer_sites)
     total = warmup + separation + final_periods
     record_size = (n_layers * total, L ÷ n_layers)
@@ -301,23 +370,30 @@ function staggered_reference_sample(
         size(record.samples) == record_size ||
             throw(DimensionMismatch("Record dimensions must be $record_size"))
     end
+    fixed_samples = isnothing(record) ? nothing : record.samples
+    warmup_data = isnothing(warmup_data) ? staggered_reference_warmup(
+        L, λ_layers, warmup, seed; samples=fixed_samples, gate_cache) : warmup_data
+    warmup_data.L == L && warmup_data.λ_layers == map(Float64, λ_layers) &&
+        warmup_data.warmup == warmup && warmup_data.seed == seed ||
+        throw(ArgumentError("warmup_data parameters do not match the reference sample"))
 
     model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
     basis = anyon_basis(model)
     dimension = length(basis)
-    initial_state = zeros(dimension)
-    initial_state[1] = 1
-    current = reshape(initial_state, dimension, 1)
+    current = reshape(copy(warmup_data.state), dimension, 1)
     buffer = similar(current)
-    rng = MersenneTwister(seed)
-    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    rng = copy(warmup_data.rng)
     samples = falses(record_size)
     sample_free_energy = zeros(n_layers * total)
-    fixed_samples = isnothing(record) ? nothing : record.samples
+    if warmup > 0
+        prefix = 1:n_layers*warmup
+        samples[prefix, :] .= warmup_data.samples
+        sample_free_energy[prefix] .= warmup_data.sample_free_energy
+    end
     x1 = separation == 0 ? 1 : L ÷ 2 + 1
     x2 = L ÷ 2 + 1
 
-    for time in 0:total
+    for time in warmup:total
         if time == warmup
             current = reshape(add_reference_qubits(model, vec(current), x1), dimension, :)
             buffer = similar(current)
@@ -330,8 +406,8 @@ function staggered_reference_sample(
         for layer in eachindex(layer_sites)
             index = n_layers * time + layer
             current, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                current, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
-                samples, index, rng, fixed_samples)
+                current, buffer, gate_cache, basis, model, warmup_data.strengths[layer], layer_sites[layer],
+                samples, index, rng, fixed_samples, warmup_data.gates[layer])
         end
     end
 

@@ -1146,6 +1146,12 @@ end
     @test born.samples == replay.samples
     @test size(born.samples) == (2(warmup + separation + final_periods), L÷2)
     @test (born.x1, born.x2) == (L÷2+1, L÷2+1)
+    warmup_data = staggered_reference_warmup(L, λ_even, λ_odd, warmup, seed)
+    shared = staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
+        warmup, final_periods, warmup_data)
+    @test shared.state == born.state
+    @test shared.samples == born.samples
+    @test shared.sample_free_energy == born.sample_free_energy
 
     model = AnyonModel(FibonacciAnyon(), L; pbc = true)
     state = zeros(length(anyon_basis(model)))

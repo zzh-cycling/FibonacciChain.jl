@@ -42,7 +42,7 @@ From the package root, small smoke runs are:
 ```sh
 julia --project=. exm/Born_OBF/corr_calculate.jl 6 0.4 7 6 6 1,2,3,4 1 10 tmp/obf_reference_scan
 julia --project=. exm/HybridEvolution/corr_calculate.jl 8 0.5 8 8 1,2,3,4 1 10 tmp/hybrid_reference_scan
-julia --project=. exm/Bulk_measure/staggered_corr_calculate.jl 6 0.7 0.2 6 6 1,2,3,4 1 10 tmp/staggered_reference_scan
+julia --threads=auto --project=. exm/Bulk_measure/staggered_corr_calculate.jl 6 0.7 0.2 6 6 1,2,3,4 1 10 tmp/staggered_reference_scan
 ```
 
 OBF arguments are `L lambda tau_idx warmup final_periods dt_csv seed_start
@@ -52,7 +52,9 @@ final_periods dt_csv seed_start seed_end output_dir`. Times are integer periods,
 **not multiples of L**. The temporal
 list must be sorted, unique, and positive; the spatial sample is added
 separately. At least two seeds are required for SEM. Use a new output directory;
-existing data are never overwritten. These example sizes/times/sample counts
+existing data are never overwritten. The staggered scan shares each seed's warmup
+across separations, precomputes measurement maps, and distributes seeds over Julia
+threads; each additional thread holds another trajectory state. These example sizes/times/sample counts
 are not convergence recommendations. Production outputs belong under
 `exm/data/OBF/` or `exm/data/HybridEvolution/`.
 
