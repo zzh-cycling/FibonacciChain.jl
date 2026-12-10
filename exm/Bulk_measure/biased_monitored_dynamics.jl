@@ -125,7 +125,8 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
         time_unit="complete_odd_then_even_period")
 end
 
-function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field)
+function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field;
+    log_probability=nothing)
     a, b = amplitudes
     _biased_kraus!(plus, state, projected, a, b)
     _biased_kraus!(minus, state, projected, b, a)
@@ -138,6 +139,7 @@ function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field
     total = weight_plus + weight_minus
     choose_plus = rand(rng) * total < weight_plus
     branch, branch_norm = choose_plus ? (plus, norm_plus) : (minus, norm_minus)
+    isnothing(log_probability) || (log_probability[] = 2log(branch_norm))
     state .= branch ./ branch_norm
     # e^(s*h) p_s / q_s = C for either outcome.
     return (choose_plus ? 1 : -1), shift + log(total)
@@ -166,6 +168,8 @@ end
 Estimate the tilted Born ensemble with a locally tilted proposal and the exact
 per-event importance correction. `h` overrides beta for both layers, including
 at gamma=1. The initial state and odd-then-even schedule match `simulate_biased_born`.
+Set `terminal_half_strength=true` to halve the final layer's lambda and bias
+field, matching the legacy monitored-dynamics boundary convention.
 
 Returns final `states`, normalized `weights`, and signed vacuum counts `A_odd`
 and `A_even` for those same particles. `logZ` estimates the log normalizer of
@@ -173,10 +177,13 @@ the full record ensemble. `ess_history` gives ESS before resampling at each
 layer, and `resampled_layers` lists the layers resampled. Set `ess_threshold=0`
 to disable resampling. Estimate errors from independent runs, since descendants
 of a resampled particle share the same history.
+`record_free_energy` retains `-log P0(record)` along each surviving ancestry;
+estimate its tilted mean with the returned final weights.
 """
 function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     gamma_odd::Real=gamma_even, beta::Real=0, h::Union{Nothing,Real}=nothing,
-    nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing)
+    nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing,
+    terminal_half_strength::Bool=false)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles > 0 || throw(ArgumentError("nparticles must be positive"))
     0 <= ess_threshold <= 1 || throw(ArgumentError("ess_threshold must be in [0,1]"))
@@ -186,8 +193,25 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     basis = anyon_basis(model)
     state = _biased_initial_state(basis, initial_state)
     projected, plus, minus = similar(state), similar(state), similar(state)
+    # Cache the time-independent vacuum projector action for each site.
+    projector_maps = map(1:L) do site
+        targets = collect(eachindex(basis))
+        diagonal, offdiagonal = zeros(length(basis)), zeros(length(basis))
+        for i in eachindex(basis)
+            result = FibonacciChain.measure_basismap(model, Inf, basis[i], site, true)
+            diagonal[i] = result.w1
+            if !iszero(result.w2)
+                target = searchsortedfirst(basis, result.s2)
+                targets[target], offdiagonal[target] = i, result.w2
+            end
+        end
+        (; targets, diagonal, offdiagonal)
+    end
     states = [copy(state) for _ in 1:nparticles]
+    samples = falses(2t, L÷2, nparticles)
     counts = zeros(Int, 2, nparticles)
+    record_free_energy = zeros(nparticles)
+    log_probability = Ref(0.0)
     weights = fill(inv(nparticles), nparticles)
     uniform_logweight = -log(nparticles)
     logweights = fill(uniform_logweight, nparticles)
@@ -198,12 +222,22 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
 
     for layer in 1:2t
         parity = isodd(layer) ? 1 : 2
+        strength = parity == 1 ? gamma_odd : gamma_even
+        half_terminal = terminal_half_strength && layer == 2t
+        layer_amplitudes = half_terminal ? _biased_amplitudes(tanh(atanh(strength)/2)) : amplitudes[parity]
+        layer_field = half_terminal ? fields[parity]/2 : fields[parity]
         for site in parity:2:L, particle in eachindex(states)
             state = states[particle]
-            FibonacciChain.measuremap!(projected, model, Inf, state, site, true, basis)
+            gate = projector_maps[site]
+            @inbounds for i in eachindex(state)
+                projected[i] = gate.diagonal[i]*state[i] +
+                    gate.offdiagonal[i]*state[gate.targets[i]]
+            end
             outcome, logC = _biased_smc_step!(rng, state, projected, plus, minus,
-                amplitudes[parity], fields[parity])
+                layer_amplitudes, layer_field; log_probability)
+            record_free_energy[particle] -= log_probability[]
             counts[parity, particle] += outcome
+            samples[layer, (site-parity)÷2+1, particle] = outcome == -1
             logweights[particle] += logC
         end
 
@@ -218,12 +252,15 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         if layer < 2t && ess_history[layer] < ess_threshold * nparticles
             parents = _biased_systematic_parents(rng, weights)
             states = [copy(states[parent]) for parent in parents]
+            samples = samples[:, :, parents]
             counts = counts[:, parents]
+            record_free_energy = record_free_energy[parents]
             fill!(logweights, uniform_logweight)
             push!(resampled_layers, layer)
         end
     end
-    return (; states, weights, A_odd=counts[1, :], A_even=counts[2, :], logZ,
+    return (; states, samples, weights, record_free_energy, terminal_half_strength,
+        A_odd=counts[1, :], A_even=counts[2, :], logZ,
         ess_history, resampled_layers, L, t, gamma_even, gamma_odd, seed,
         h_odd=fields[1], h_even=fields[2])
 end
