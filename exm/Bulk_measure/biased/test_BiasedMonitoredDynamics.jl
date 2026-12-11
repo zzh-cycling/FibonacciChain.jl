@@ -1,5 +1,5 @@
 using Test, FibonacciChain, LinearAlgebra
-include("../exm/Bulk_measure/biased_monitored_dynamics.jl")
+include("biased_monitored_dynamics.jl")
 
 @testset "Biased Born ensemble" begin
     model = AnyonModel(FibonacciAnyon(), 4; pbc=true)

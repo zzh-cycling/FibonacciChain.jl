@@ -1,7 +1,7 @@
 # Reference-qubit correlations and anisotropy
 
 `Born_OBF/corr_calculate.jl`, `HybridEvolution/corr_calculate.jl`, and
-`Bulk_measure/staggered_corr_calculate.jl` use the shared ensemble and alpha
+`Bulk_measure/staggered/staggered_corr_calculate.jl` use the shared ensemble and alpha
 implementation in `reference_correlations.jl`. They implement the reference-copy
 probe used by `Bulk_measure/corr_calculate.jl`, with model-specific layer schedules
 and fresh conditional Born sampling after probe insertion.
@@ -42,7 +42,7 @@ From the package root, small smoke runs are:
 ```sh
 julia --project=. exm/Born_OBF/corr_calculate.jl 6 0.4 7 6 6 1,2,3,4 1 10 tmp/obf_reference_scan
 julia --project=. exm/HybridEvolution/corr_calculate.jl 8 0.5 8 8 1,2,3,4 1 10 tmp/hybrid_reference_scan
-julia --threads=auto --project=. exm/Bulk_measure/staggered_corr_calculate.jl 6 0.7 0.2 6 6 1,2,3,4 1 10 tmp/staggered_reference_scan
+julia --threads=auto --project=. exm/Bulk_measure/staggered/staggered_corr_calculate.jl 6 0.7 0.2 6 6 1,2,3,4 1 10 tmp/staggered_reference_scan
 ```
 
 OBF arguments are `L lambda tau_idx warmup final_periods dt_csv seed_start

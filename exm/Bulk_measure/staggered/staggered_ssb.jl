@@ -557,6 +557,8 @@ at most `exp(qr_block_strength)`. Set it to zero to use QR after each local
 factor. Projective circuits and larger strengths also use the local-factor
 path, which subdivides finite strengths into factors of strength at most one.
 These are running QR estimates, not finite-time singular-value exponents.
+`terminal_half_strength=true` halves only the last layer's strength, for replay
+of records generated with the legacy terminal boundary convention.
 
 Only `λ=Inf` permits rank loss. Its numerical rank is determined from the singular
 values of the projected orthonormal frame, using `rank_rtol` relative to the unit
@@ -592,6 +594,7 @@ function staggered_lyapunov_spectrum(
     rank_rtol::Real = 100eps(Float64),
     gate_cache::StaggeredGateCache = StaggeredGateCache(L),
     qr_block_strength::Real = 8.0,
+    terminal_half_strength::Bool = false,
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
     gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
@@ -642,6 +645,7 @@ function staggered_lyapunov_spectrum(
         block_strength = 0.0
         log_stretches = view(local_log_stretches, 1:k_now, step)
         for (layer, λ) in enumerate(λ_layers)
+            terminal_half_strength && step == periods && layer == n_layers && (λ /= 2)
             sites = layer_sites[layer]
             if λ == 0
                 local_log_stretches[1:k_now, step] .-= length(sites) * log(2) / 2

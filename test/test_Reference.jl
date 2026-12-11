@@ -1054,7 +1054,7 @@ end
 end
 
 @testset "Staggered SSB reference entropy" begin
-    include(joinpath(@__DIR__, "../exm/Bulk_measure/staggered_ssb.jl"))
+    include(joinpath(@__DIR__, "../exm/Bulk_measure/staggered/staggered_ssb.jl"))
     model = AnyonModel(FibonacciAnyon(), 4; pbc = true)
     dimension = length(anyon_basis(model))
     initial_state = zeros(dimension)

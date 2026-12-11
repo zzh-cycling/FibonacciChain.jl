@@ -1,5 +1,5 @@
 include("staggered_ssb.jl")
-include("../reference_correlations.jl")
+include("../../reference_correlations.jl")
 
 function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_periods,
     separations, seeds, output; bootstrap_samples::Int = 1000,

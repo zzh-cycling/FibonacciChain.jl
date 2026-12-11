@@ -131,6 +131,14 @@ function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field
     _biased_kraus!(plus, state, projected, a, b)
     _biased_kraus!(minus, state, projected, b, a)
     norm_plus, norm_minus = norm(plus), norm(minus)
+    choose_plus, logC = _biased_smc_choice(rng, norm_plus, norm_minus, field)
+    branch, branch_norm = choose_plus ? (plus, norm_plus) : (minus, norm_minus)
+    isnothing(log_probability) || (log_probability[] = 2log(branch_norm))
+    state .= branch ./ branch_norm
+    return (choose_plus ? 1 : -1), logC
+end
+
+function _biased_smc_choice(rng, norm_plus, norm_minus, field)
     log_plus = 2log(norm_plus) + field
     log_minus = 2log(norm_minus) - field
     shift = max(log_plus, log_minus)
@@ -138,11 +146,17 @@ function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field
     weight_plus, weight_minus = exp(log_plus-shift), exp(log_minus-shift)
     total = weight_plus + weight_minus
     choose_plus = rand(rng) * total < weight_plus
-    branch, branch_norm = choose_plus ? (plus, norm_plus) : (minus, norm_minus)
-    isnothing(log_probability) || (log_probability[] = 2log(branch_norm))
-    state .= branch ./ branch_norm
     # e^(s*h) p_s / q_s = C for either outcome.
-    return (choose_plus ? 1 : -1), shift + log(total)
+    return choose_plus, shift + log(total)
+end
+
+"""Charge-tagged all-zero state, with columns |0> Pi_1 psi and |1> Pi_tau psi."""
+function biased_reference_initial_state(L::Int)
+    model = AnyonModel(FibonacciAnyon(), L; pbc=true)
+    psi = _biased_initial_state(anyon_basis(model), nothing)
+    phi = (1+sqrt(5.0))/2
+    ypsi = topological_charge_map(model)*psi
+    return hcat((ypsi .+ inv(phi).*psi)./sqrt(5), (phi.*psi .- ypsi)./sqrt(5))
 end
 
 function _biased_systematic_parents(rng, weights)
@@ -160,6 +174,9 @@ function _biased_systematic_parents(rng, weights)
     end
     return parents
 end
+
+# Uniform weights can round to ESS=N-eps; do not consume an extra resampling draw.
+_biased_should_resample(ess,n,threshold) = ess < threshold*n - 100eps(Float64)*n
 
 """
     simulate_biased_smc(L, t; gamma_even, gamma_odd=gamma_even, beta=0, h=nothing,
@@ -179,11 +196,17 @@ to disable resampling. Estimate errors from independent runs, since descendants
 of a resampled particle share the same history.
 `record_free_energy` retains `-log P0(record)` along each surviving ancestry;
 estimate its tilted mean with the returned final weights.
+`initial_state` may be a physical vector or a matrix of joint-reference columns.
+`state_transform(period,state)` applies norm-preserving reference insertions at
+period boundaries, including period zero; it must preserve the physical row basis.
+`period_observer(period,states,weights)` sees the normalized filtering population
+after insertions and any resampling. Treat its arguments as read-only. Prefix
+means and full-horizon means using final weights are different ensembles.
 """
 function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     gamma_odd::Real=gamma_even, beta::Real=0, h::Union{Nothing,Real}=nothing,
     nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing,
-    terminal_half_strength::Bool=false)
+    terminal_half_strength::Bool=false, state_transform=nothing, period_observer=nothing)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles > 0 || throw(ArgumentError("nparticles must be positive"))
     0 <= ess_threshold <= 1 || throw(ArgumentError("ess_threshold must be in [0,1]"))
@@ -191,7 +214,14 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     amplitudes = _biased_amplitudes.((gamma_odd, gamma_even))
     model = AnyonModel(FibonacciAnyon(), L; pbc=true)
     basis = anyon_basis(model)
-    state = _biased_initial_state(basis, initial_state)
+    state = if initial_state isa AbstractMatrix
+        size(initial_state,1)==length(basis) && size(initial_state,2)>0 &&
+            isfinite(norm(initial_state)) && norm(initial_state)>0 ||
+            throw(ArgumentError("invalid joint initial state"))
+        normalize(collect(1.0 .* initial_state))
+    else
+        _biased_initial_state(basis, initial_state)
+    end
     projected, plus, minus = similar(state), similar(state), similar(state)
     # Cache the time-independent vacuum projector action for each site.
     projector_maps = map(1:L) do site
@@ -220,6 +250,13 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     logZ = 0.0
     rng = MersenneTwister(seed)
 
+    if !isnothing(state_transform)
+        states = [state_transform(0, state) for state in states]
+        all(state -> size(state,1)==length(basis) && isapprox(norm(state),1;atol=1e-10),states) ||
+            error("state_transform must preserve normalization and the physical basis")
+        projected, plus, minus = (similar(first(states)) for _ in 1:3)
+    end
+    isnothing(period_observer) || period_observer(0, states, copy(weights))
     for layer in 1:2t
         parity = isodd(layer) ? 1 : 2
         strength = parity == 1 ? gamma_odd : gamma_even
@@ -229,9 +266,9 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         for site in parity:2:L, particle in eachindex(states)
             state = states[particle]
             gate = projector_maps[site]
-            @inbounds for i in eachindex(state)
-                projected[i] = gate.diagonal[i]*state[i] +
-                    gate.offdiagonal[i]*state[gate.targets[i]]
+            @inbounds for column in axes(state,2), i in eachindex(gate.targets)
+                projected[i,column] = gate.diagonal[i]*state[i,column] +
+                    gate.offdiagonal[i]*state[gate.targets[i],column]
             end
             outcome, logC = _biased_smc_step!(rng, state, projected, plus, minus,
                 layer_amplitudes, layer_field; log_probability)
@@ -249,17 +286,28 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         logZ += shift + log_total
         @. logweights = logweights - shift - log_total
         ess_history[layer] = inv(sum(abs2, weights))
-        if layer < 2t && ess_history[layer] < ess_threshold * nparticles
+        if layer < 2t && _biased_should_resample(ess_history[layer],nparticles,ess_threshold)
             parents = _biased_systematic_parents(rng, weights)
             states = [copy(states[parent]) for parent in parents]
             samples = samples[:, :, parents]
             counts = counts[:, parents]
             record_free_energy = record_free_energy[parents]
             fill!(logweights, uniform_logweight)
+            fill!(weights, inv(nparticles))
             push!(resampled_layers, layer)
         end
+        if iseven(layer)
+            time = layer÷2
+            if !isnothing(state_transform)
+                states = [state_transform(time, state) for state in states]
+                all(state -> size(state,1)==length(basis) && isapprox(norm(state),1;atol=1e-10),states) ||
+                    error("state_transform must preserve normalization and the physical basis")
+                projected, plus, minus = (similar(first(states)) for _ in 1:3)
+            end
+            isnothing(period_observer) || period_observer(time, states, copy(weights))
+        end
     end
-    return (; states, samples, weights, record_free_energy, terminal_half_strength,
+    return (; states, samples, weights, record_free_energy, terminal_half_strength,beta,
         A_odd=counts[1, :], A_even=counts[2, :], logZ,
         ess_history, resampled_layers, L, t, gamma_even, gamma_odd, seed,
         h_odd=fields[1], h_even=fields[2])
