@@ -15,7 +15,7 @@ mean, not a mean of resampled particles without weights, is `correlation`.
 function biased_reference_sample(L::Int,separation::Int,seed::Int;
     gamma_even::Real,gamma_odd::Real=gamma_even,beta::Real=0,h=nothing,
     warmup::Int,final_periods::Int,nparticles::Int=1000,ess_threshold::Real=0.5,
-    terminal_half_strength::Bool=false)
+    terminal_half_strength::Bool=false,parallel_particles::Bool=false)
     min(warmup,separation,final_periods)>=0 || throw(ArgumentError("negative time"))
     iseven(L) && L>=4 || throw(ArgumentError("need even L>=4"))
     model=AnyonModel(FibonacciAnyon(),L;pbc=true)
@@ -30,7 +30,7 @@ function biased_reference_sample(L::Int,separation::Int,seed::Int;
     end
     total=warmup+separation+final_periods
     population=simulate_biased_smc(L,total;gamma_even,gamma_odd,beta,h,seed,
-        nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength)
+        nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles)
     entropies=zeros(3,nparticles)
     for (i,state) in enumerate(population.states)
         entropies[:,i]=[ee(reference_rdm(model,region,vec(state))) for region in ([1],[2],[1,2])]

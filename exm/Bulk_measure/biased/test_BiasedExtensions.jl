@@ -82,6 +82,18 @@ end
     @test sector.sampling_sector==:trivial
 end
 
+@testset "Threaded SMC preserves records and reference MI" begin
+    options=(gamma_even=0.7,beta=0.5,warmup=1,final_periods=2,
+        nparticles=13,ess_threshold=0.99)
+    serial=biased_reference_sample(6,1,7;options...)
+    threaded=biased_reference_sample(6,1,7;options...,parallel_particles=true)
+    @test serial.samples==threaded.samples
+    @test serial.weights==threaded.weights
+    @test serial.record_free_energy==threaded.record_free_energy
+    @test serial.logZ==threaded.logZ
+    @test serial.correlation==threaded.correlation
+end
+
 @testset "MPS tilted SMC agrees with ED, including resampling" begin
     for charge in (false,true)
         initial=charge ? biased_reference_initial_state(4) : nothing

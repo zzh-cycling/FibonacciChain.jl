@@ -145,7 +145,8 @@ function _biased_smc_choice(rng, norm_plus, norm_minus, field)
     isfinite(shift) || error("invalid tilted branch probabilities")
     weight_plus, weight_minus = exp(log_plus-shift), exp(log_minus-shift)
     total = weight_plus + weight_minus
-    choose_plus = rand(rng) * total < weight_plus
+    draw = rng isa Real ? rng : rand(rng)
+    choose_plus = draw * total < weight_plus
     # e^(s*h) p_s / q_s = C for either outcome.
     return choose_plus, shift + log(total)
 end
@@ -178,6 +179,38 @@ end
 # Uniform weights can round to ESS=N-eps; do not consume an extra resampling draw.
 _biased_should_resample(ess,n,threshold) = ess < threshold*n - 100eps(Float64)*n
 
+function _biased_parallel_layer!(states,maps,sites,amplitudes,field,rng,counts,costs,logweights,parity)
+    n=length(states)
+    # Same draw order as the serial site-then-particle loop.
+    draws=Matrix{Float64}(undef,n,length(sites))
+    for column in axes(draws,2),particle in axes(draws,1)
+        draws[particle,column]=rand(rng)
+    end
+    bits=Matrix{Bool}(undef,length(sites),n)
+    workers=Threads.nthreads()
+    Threads.@threads :static for worker in 1:workers
+        projected,plus,minus=(similar(first(states)) for _ in 1:3)
+        logp=Ref(0.0)
+        for particle in worker:workers:n
+            state=states[particle]
+            for (column,site) in enumerate(sites)
+                gate=maps[site]
+                @inbounds for r in axes(state,2),i in eachindex(gate.targets)
+                    projected[i,r]=gate.diagonal[i]*state[i,r]+gate.offdiagonal[i]*state[gate.targets[i],r]
+                end
+                outcome,logC=_biased_smc_step!(draws[particle,column],state,projected,plus,minus,
+                    amplitudes,field;log_probability=logp)
+                costs[particle]-=logp[]
+                logweights[particle]+=logC
+                counts[parity,particle]+=outcome
+                bits[column,particle]=outcome==-1
+            end
+        end
+    end
+    # Write packed bits serially to avoid races on shared BitArray words.
+    return bits
+end
+
 """
     simulate_biased_smc(L, t; gamma_even, gamma_odd=gamma_even, beta=0, h=nothing,
                         nparticles=1000, ess_threshold=0.5, seed=1, initial_state=nothing)
@@ -206,7 +239,8 @@ means and full-horizon means using final weights are different ensembles.
 function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     gamma_odd::Real=gamma_even, beta::Real=0, h::Union{Nothing,Real}=nothing,
     nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing,
-    terminal_half_strength::Bool=false, state_transform=nothing, period_observer=nothing)
+    terminal_half_strength::Bool=false, state_transform=nothing, period_observer=nothing,
+    parallel_particles::Bool=false)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles > 0 || throw(ArgumentError("nparticles must be positive"))
     0 <= ess_threshold <= 1 || throw(ArgumentError("ess_threshold must be in [0,1]"))
@@ -263,6 +297,10 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         half_terminal = terminal_half_strength && layer == 2t
         layer_amplitudes = half_terminal ? _biased_amplitudes(tanh(atanh(strength)/2)) : amplitudes[parity]
         layer_field = half_terminal ? fields[parity]/2 : fields[parity]
+        if parallel_particles
+            samples[layer,:,:]=_biased_parallel_layer!(states,projector_maps,parity:2:L,
+                layer_amplitudes,layer_field,rng,counts,record_free_energy,logweights,parity)
+        else
         for site in parity:2:L, particle in eachindex(states)
             state = states[particle]
             gate = projector_maps[site]
@@ -276,6 +314,7 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
             counts[parity, particle] += outcome
             samples[layer, (site-parity)÷2+1, particle] = outcome == -1
             logweights[particle] += logC
+        end
         end
 
         shift = maximum(logweights)
