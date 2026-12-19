@@ -1748,7 +1748,7 @@ end
                    samples::Union{Nothing,BitMatrix}=nothing)
     bulk_evolution(model::AnyonModel, sites, state::MPS, measure_config::MeasureConfig,
                    samples::Union{Nothing,BitMatrix}=nothing;
-                   cutoff::Float64=1e-10, maxdim::Int=100)
+                   normalized::Bool=true, skip_identity_layers::Bool=false)
 
 Perform bulk measurement evolution from t₁ to t₂ on quantum state.
 
@@ -1781,8 +1781,11 @@ Evolve an MPS state under bulk measurements.
 - `state::MPS`: Initial MPS quantum state
 - `measure_config::MeasureConfig`: Configuration struct containing τ, t₁, t₂, mode, rng, etc.
 - `samples::Union{Nothing,BitMatrix}=nothing`: Predefined measurement sequences for `:sample` mode
-- `cutoff::Float64=1e-10`: MPS truncation cutoff
-- `maxdim::Int=100`: Maximum bond dimension
+- `normalized`: Normalize fixed-record evolution after each event.
+- `skip_identity_layers`: For normalized OBF trajectories starting from a normalized
+  state, skip zero-strength tensor updates while retaining the random draws and
+  layer free energies. Use the same option for replay. This omits redundant
+  compressions, which can change finite-cutoff results. Defaults to `false`.
 
 ### Returns
 - `Measurement_outcome_mps_bulk`: A struct containing:

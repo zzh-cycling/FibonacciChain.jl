@@ -19,8 +19,12 @@ end
 
 function _biased_mps_event(rng,state,op_plus,op_minus,field,site,L;
     cutoff,maxdim,fixed_sample=nothing)
-    plus=apply(op_plus,state;cutoff=0.0)
-    minus=apply(op_minus,state;cutoff=0.0)
+    if 1 < site < L
+        work, plus, minus = _joint_bulk_candidates(state, site, op_plus, op_minus)
+    else
+        plus = apply(op_plus, state; cutoff=0.0)
+        minus = apply(op_minus, state; cutoff=0.0)
+    end
     np,nm=norm(plus),norm(minus)
     isapprox(np^2+nm^2,1;atol=1e-8) || error("MPS branch probabilities do not sum to one")
     chosen,logC=_biased_smc_choice(rng,np,nm,field)
@@ -28,13 +32,11 @@ function _biased_mps_event(rng,state,op_plus,op_minus,field,site,L;
     candidate,norm_branch=chosen ? (plus,np) : (minus,nm)
     norm_branch>0 || error("zero-probability MPS replay branch")
     cost=-2log(norm_branch)
-    rmul!(candidate,inv(norm_branch))
-    support=1<site<L ? (site:site+2) : (1:L+1)
-    truncate!(candidate;cutoff,maxdim,site_range=support)
-    retained=real(inner(candidate,candidate))
-    isfinite(retained) && retained>0 || error("MPS truncation removed the selected state")
-    discarded=max(0.0,1-retained)
-    rmul!(candidate,inv(sqrt(retained)))
+    if 1 < site < L
+        work[site:site+2, cutoff=0.0] = candidate
+        candidate = work
+    end
+    discarded = _truncate_joint_branch!(candidate, norm_branch^2, site, L; cutoff, maxdim)
     return candidate,logC,cost,!chosen,discarded
 end
 

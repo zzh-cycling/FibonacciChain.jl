@@ -1,5 +1,24 @@
 using FibonacciChain, ITensors, ITensorMPS, LinearAlgebra, Random
 
+# With the center inside this three-site block its tensor norm is the
+# full branch norm. Split only the selected branch, then use the same
+# right-to-left truncation as for the wrap-around MPO.
+function _joint_bulk_candidates(joint, site, op_a, op_b)
+    work = orthogonalize(joint, site)
+    block = work[site] * work[site+1] * work[site+2]
+    return work, apply(op_a, block), apply(op_b, block)
+end
+
+function _truncate_joint_branch!(candidate, probability, site, L; cutoff, maxdim)
+    rmul!(candidate, inv(sqrt(probability)))
+    support = 1 < site < L ? (site:site+2) : (1:L+1)
+    truncate!(candidate; cutoff, maxdim, site_range=support)
+    retained = norm(candidate)
+    isfinite(retained) && retained > 0 || error("MPS truncation removed the selected state")
+    rmul!(candidate, inv(retained))
+    return max(0.0, 1 - retained^2)
+end
+
 function _staggered_mps_branches(joint, ref)
     [MPS(vcat([joint[1] * onehot(ref => r) * joint[2]], joint[3:end])) for r in 1:2]
 end
@@ -32,7 +51,7 @@ function _staggered_mps_final(joint, sites, Y, ref; cutoff, maxdim)
         weights[r] > 0 || continue
         rmul!(ψ, inv(sqrt(weights[r])))
         y[r] = real(inner(ψ', Y, ψ))
-        profiles[:,r] = [ee_mps(ψ, x) for x in 1:L-1]
+        profiles[:,r] = anyon_eelis(AnyonModel(FibonacciAnyon(), L; pbc=true), ψ)
         entropies[:,r] = [_staggered_mps_region_entropy(ψ, region) for region in regions]
         τψ = _staggered_mps_sector_state(ψ, Y, 2; cutoff, maxdim)
         occupation_weight += weights[r] * real(inner(τψ, τψ))
@@ -118,33 +137,34 @@ function simulate_staggered_ssb_mps(
             for layer in 1:2
                 index = 2(period-1) + layer
                 for (event, (site, op_false, op_true)) in enumerate(operators[layer])
-                    if index > replay_layers
-                        candidate = apply(op_false, joint; cutoff=0.0)
-                        p_false = clamp(real(inner(candidate, candidate)), 0.0, 1.0)
-                        suppressed_vacuum = rand(rng) < p_false
-                        if !suppressed_vacuum
-                            candidate = apply(op_true, joint; cutoff=0.0)
-                        end
-                    else
-                        # Advance the original seed stream while replaying its fixed prefix.
-                        rand(rng)
+                    # Replay consumes the same draw as a fresh event.
+                    draw = rand(rng)
+                    if index <= replay_layers
                         suppressed_vacuum = outcomes[index,event]
                         candidate = apply(suppressed_vacuum ? op_false : op_true, joint; cutoff=0.0)
+                        probability = norm(candidate)^2
+                    elseif 1 < site < L
+                        candidate, a, b = _joint_bulk_candidates(joint, site, op_false, op_true)
+                        p_false = norm(a)^2
+                        suppressed_vacuum = draw < p_false
+                        probability = suppressed_vacuum ? p_false : norm(b)^2
+                        candidate[site:site+2, cutoff=0.0] = suppressed_vacuum ? a : b
+                    else
+                        candidate = apply(op_false, joint; cutoff=0.0)
+                        probability = norm(candidate)^2
+                        suppressed_vacuum = draw < probability
+                        if !suppressed_vacuum
+                            candidate = apply(op_true, joint; cutoff=0.0)
+                            probability = norm(candidate)^2
+                        end
                     end
-                    probability = real(inner(candidate, candidate))
                     isfinite(probability) && probability > 0 ||
                         error("invalid branch probability at layer $index, event $event")
                     sample_free_energy[index] -= log(probability)
                     record[index,event] = suppressed_vacuum
-                    rmul!(candidate, inv(sqrt(probability)))
-                    # Only the two bonds inside a bulk gate can grow. The
-                    # wrap-around MPO can grow bonds across the whole chain.
-                    support = 1 < site < L ? (site:site+2) : (1:L+1)
-                    truncate!(candidate; cutoff, maxdim, site_range=support)
-                    retained_weight = real(inner(candidate, candidate))
-                    discarded_weight = max(0.0, 1 - retained_weight)
+                    discarded_weight = _truncate_joint_branch!(
+                        candidate, probability, site, L; cutoff, maxdim)
                     max_discarded_weight = max(max_discarded_weight, discarded_weight)
-                    rmul!(candidate, inv(sqrt(retained_weight)))
                     joint = candidate
                     max_bond_dimension = max(max_bond_dimension, maxlinkdim(joint))
                 end

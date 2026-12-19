@@ -1,5 +1,6 @@
 isdefined(@__MODULE__, :simulate_biased_smc) || include("biased_monitored_dynamics.jl")
 isdefined(@__MODULE__, :reference_correlation_summary) || include("../../reference_correlations.jl")
+isdefined(@__MODULE__, :_reference_pair_entropies) || include("../reference_pair.jl")
 
 """
     biased_reference_sample(L, separation, seed; gamma_even, gamma_odd=gamma_even,
@@ -19,13 +20,15 @@ function biased_reference_sample(L::Int,separation::Int,seed::Int;
     min(warmup,separation,final_periods)>=0 || throw(ArgumentError("negative time"))
     iseven(L) && L>=4 || throw(ArgumentError("need even L>=4"))
     model=AnyonModel(FibonacciAnyon(),L;pbc=true)
-    dimension=length(anyon_basis(model))
-    initial=reshape(_biased_initial_state(anyon_basis(model),nothing),dimension,1)
+    basis=anyon_basis(model)
+    initial=reshape(_biased_initial_state(basis,nothing),length(basis),1)
     x1=separation==0 ? 1 : L÷2+1
     x2=L÷2+1
+    bits1 = [Bool(path[L-x1+1]) for path in basis]
+    bits2 = x1 == x2 ? bits1 : [Bool(path[L-x2+1]) for path in basis]
     function insert(time,state)
-        time==warmup && (state=reshape(add_reference_qubits(model,vec(state),x1),dimension,:))
-        time==warmup+separation && (state=reshape(add_reference_qubits(model,vec(state),x2),dimension,:))
+        time==warmup && (state=_copy_reference_bit(state, bits1))
+        time==warmup+separation && (state=_copy_reference_bit(state, bits2))
         return state
     end
     total=warmup+separation+final_periods
@@ -33,7 +36,7 @@ function biased_reference_sample(L::Int,separation::Int,seed::Int;
         nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles)
     entropies=zeros(3,nparticles)
     for (i,state) in enumerate(population.states)
-        entropies[:,i]=[ee(reference_rdm(model,region,vec(state))) for region in ([1],[2],[1,2])]
+        entropies[:,i]=collect(_reference_pair_entropies(state))
     end
     correlations=vec(entropies[1,:]+entropies[2,:]-entropies[3,:])
     return (;population...,beta,warmup,separation,final_periods,x1,x2,

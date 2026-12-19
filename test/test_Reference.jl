@@ -1173,6 +1173,15 @@ end
     @test born.state ≈ state atol = 1e-12
     s1, s2, s12 = [ee(reference_rdm(model, refs, state)) for refs in ([1], [2], [1, 2])]
     @test born.correlation ≈ s1 + s2 - s12 atol = 1e-12
+    @test born.reference_entropies ≈ [s1, s2, s12] atol = 1e-12
+
+    basis = anyon_basis(model)
+    ψ = randn(MersenneTwister(17), ComplexF64, length(basis), 2)
+    bits = [Bool(path[L-1]) for path in basis]
+    pair = _copy_reference_bit(ψ, bits)
+    @test vec(pair) == add_reference_qubits(model, vec(ψ), 2)
+    expected = [ee(reference_rdm(model, refs, vec(pair))) for refs in ([1], [2], [1, 2])]
+    @test collect(_reference_pair_entropies(pair)) ≈ expected atol = 1e-12
 
     spatial = staggered_reference_sample(L, λ_even, λ_odd, 0, seed; warmup, final_periods)
     @test (spatial.x1, spatial.x2) == (1, L÷2+1)
@@ -1369,6 +1378,11 @@ end
         end
         retained = rank(transfer)
         projected = staggered_lyapunov_spectrum(L, Inf, 0.0, samples; n_states = dimension)
+        @test projected.method == "running_QR_per_projective_layer_and_finite_substep"
+        initial_frame = Matrix(qr(randn(MersenneTwister(0), dimension, dimension)).Q)
+        first_qr = qr(transfer * initial_frame[:, 1:retained])
+        @test projected.local_log_stretches[1:retained, 1] ≈
+            log.(abs.(diag(first_qr.R))) .- L * log(2) / 4 atol = 1e-12
         @test projected.numerical_rank == fill(retained, 6)
         @test all(isfinite, projected.lyapunov_exponents[1:retained, :])
         @test all(==(-Inf), projected.lyapunov_exponents[retained+1:end, :])

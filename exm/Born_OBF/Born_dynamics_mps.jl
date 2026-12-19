@@ -8,6 +8,34 @@ using Random
 const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
 @everywhere include($BORN_OBF_CONFIG)
 
+# Different factorizations can retain different subspaces near the cutoff.
+# Keep their trajectories separate, using the same flags for collection.
+skip_identity_layers = "--skip-identity-layers" in ARGS
+parity_mps = "--parity-mps" in ARGS
+array_mps = parity_mps || "--array-mps" in ARGS
+array_mps && skip_identity_layers && error("Choose only one MPS optimization")
+lambda_args = filter(arg -> startswith(arg, "--lambda="), ARGS)
+length(lambda_args) <= 1 || error("Specify --lambda=VALUE only once")
+selected_lambda = isempty(lambda_args) ? nothing : parse(Float64, split(only(lambda_args), '=')[2])
+isnothing(selected_lambda) || (isfinite(selected_lambda) && 0 <= selected_lambda) ||
+    error("Expected a nonnegative finite coupling")
+if array_mps
+    backend = joinpath(@__DIR__, "obf_array_mps.jl")
+    @everywhere include($backend)
+end
+@everywhere const OBF_PARITY_MPS = $parity_mps
+@everywhere const OBF_ARRAY_MPS = $array_mps
+@everywhere const OBF_SKIP_IDENTITY = $skip_identity_layers
+@everywhere const OBF_MPS_ROOT = if OBF_PARITY_MPS
+    "exm/data/OBF/Born_dynamics_records_parity_mps"
+elseif OBF_ARRAY_MPS
+    "exm/data/OBF/Born_dynamics_records_array_mps"
+elseif OBF_SKIP_IDENTITY
+    "exm/data/OBF/Born_dynamics_records_mps_skip_identity"
+else
+    "exm/data/OBF/Born_dynamics_records_mps"
+end
+
 @everywhere begin
     using FibonacciChain
     using ITensorMPS, ITensors
@@ -28,7 +56,6 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
             rng = MersenneTwister(index)
 
             model = obf_model(L, λ)
-            ψ, sites = evenparity_mps(L)
             config = MeasureConfig(
                 τ = τ,
                 mode = :Born,
@@ -38,14 +65,19 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
                 maxdim = χ,
             )
 
-            @time mps_mo = bulk_evolution(model, sites, ψ, config)
+            mps_mo = if OBF_ARRAY_MPS
+                obf_array_mps(model, config; parity=OBF_PARITY_MPS)
+            else
+                ψ, sites = evenparity_mps(L)
+                bulk_evolution(model, sites, ψ, config; skip_identity_layers = OBF_SKIP_IDENTITY)
+            end
             sample, sample_free_energy = mps_mo.samples, mps_mo.free_energys
             halfchain_EE_tlis = mps_mo.entanglement_entropys
 
-            final_EElis = anyon_eelis(model, mps_mo.state)
+            final_EElis = OBF_ARRAY_MPS ? mps_mo.final_EElis : anyon_eelis(model, mps_mo.state)
 
             save(
-                "exm/data/OBF/Born_dynamics_records_mps/L$(L)/gammaind$(τind)/λ$(λ)/chi$(χ)/t$(t)_samples$(index)_chi$(χ).jld2",
+                "$OBF_MPS_ROOT/L$(L)/gammaind$(τind)/λ$(λ)/chi$(χ)/t$(t)_samples$(index)_chi$(χ).jld2",
                 "sample",
                 sample,
                 "sample_free_energy",
@@ -66,23 +98,19 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
 
     function samples_collect(L::Int64, τind::Int64, λ::Float64, χ::Int64 = 500)
         t, _, _ = get_born_dynamics_params(τind, L, λ)
-        dir_path = "exm/data/OBF/Born_dynamics_records_mps/L$(L)/gammaind$(τind)/λ$(λ)/chi$(χ)"
-        samples_num = length(
-            filter(
-                f -> startswith(f, "t$(t)_samples") && endswith(f, "_chi$(χ).jld2"),
-                readdir(dir_path),
-            ),
+        dir_path = "$OBF_MPS_ROOT/L$(L)/gammaind$(τind)/λ$(λ)/chi$(χ)"
+        existing_files = filter(
+            f -> startswith(f, "t$(t)_samples") && endswith(f, "_chi$(χ).jld2"),
+            readdir(dir_path),
         )
+        samples_num = length(existing_files)
+        samples_num > 0 || error("No records for t=$t in $dir_path")
         ensemble = Vector{BitMatrix}(undef, samples_num)
         ensemble_free_energy = Vector{Vector{Float32}}(undef, samples_num)
         ensemble_seed = zeros(samples_num)
         ensemble_EE_dynamics = zeros(samples_num, t * L)
         ensemble_final_EElis = zeros(samples_num, L-1)
 
-        existing_files = filter(
-            f -> startswith(f, "t$(t)_samples") && endswith(f, "_chi$(χ).jld2"),
-            readdir(dir_path),
-        )
         for (i, fname) in enumerate(existing_files)
             sample, sample_free_energy, seed, halfchain_EE_tlis, final_EElis = load(
                 joinpath(dir_path, fname),
@@ -106,7 +134,7 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
         stderr_EE_tlis = (std(ensemble_EE_dynamics, dims = 1) ./ sqrt(samples_num))[:]
 
         save(
-            "exm/data/OBF/Born_dynamics_records_mps/L$(L)/gammaind$(τind)/λ$(λ)/ensemble_λ$(λ)_t$(t)_chi$(χ).jld2",
+            "$OBF_MPS_ROOT/L$(L)/gammaind$(τind)/λ$(λ)/ensemble_λ$(λ)_t$(t)_chi$(χ).jld2",
             "ensemble",
             ensemble,
             "ensemble_free_energy",
@@ -128,8 +156,12 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
         # timewindow, over t, need to times L
         τ = τlis[τind]
         t, _, start = get_born_dynamics_params(τind, L, λ)
-        load_data_path = "exm/data/OBF/Born_dynamics_records_mps/L$(L)/gammaind$(τind)/λ$(λ)/ensemble_λ$(λ)_t$(t)_chi$(χ).jld2"
-        data = load(load_data_path)
+        load_data_path = "$OBF_MPS_ROOT/L$(L)/gammaind$(τind)/λ$(λ)/ensemble_λ$(λ)_t$(t)_chi$(χ).jld2"
+        # The measurement records can be much larger than the FE histories.
+        data = jldopen(load_data_path, "r") do file
+            Dict(k => file[k] for k in ("average_EE_tlis", "stderr_EE_tlis",
+                "bulk_meanEElis", "ensemble_stderr_EElis", "ensemble_free_energy", "ensemble_seed"))
+        end
 
         average_EE_tlis, stderr_EE_tlis = data["average_EE_tlis"], data["stderr_EE_tlis"]
         bulk_meanEElis, ensemble_stderr_EElis =
@@ -162,7 +194,7 @@ const BORN_OBF_CONFIG = joinpath(@__DIR__, "config.jl")
         bulk_FE_stderr = std(time_FElis_window ./2) / sqrt(length(time_FElis_window))
 
         save(
-            "exm/data/OBF/Born_dynamics_records_mps/L$(L)/gammaind$(τind)/λ$(λ)/monitored_EE_FEdynamics_λ$(λ)_t$(t)_chi$(χ).jld2",
+            "$OBF_MPS_ROOT/L$(L)/gammaind$(τind)/λ$(λ)/monitored_EE_FEdynamics_λ$(λ)_t$(t)_chi$(χ).jld2",
             "average_EE_tlis",
             average_EE_tlis,
             "stderr_EE_tlis",
@@ -195,9 +227,9 @@ end
 if length(ARGS) == 0
     println("No arguments provided.")
     println(
-        "Usage: julia -p N monitored_dynamics_mps.jl mode L τ_idx index_start index_end",
+        "Usage: julia -p N Born_dynamics_mps.jl mode L τ_idx χ [index_start index_end] [--lambda=VALUE] [--array-mps | --parity-mps | --skip-identity-layers]",
     )
-    println("Example: julia -p 16 monitored_dynamics_mps.jl 2 10 7 1 100")
+    println("Example: julia -p 16 Born_dynamics_mps.jl 2 24 7 64 1 100 --lambda=0.5 --parity-mps")
 else
     mode = parse(Int64, ARGS[1])
     if mode == 1
@@ -205,14 +237,22 @@ else
         τ_idx = parse(Int64, ARGS[3])
         χ = parse(Int64, ARGS[4])
 
-        tasklis = [(L, λ, τ_idx, χ) for λ in λlis]
+        # Use the same coupling and backend flags for generation and collection.
+        grid = isnothing(selected_lambda) ? λlis : [selected_lambda]
+        couplings = filter(grid) do λ
+            isdir("$OBF_MPS_ROOT/L$(L)/gammaind$(τ_idx)/λ$(λ)/chi$(χ)")
+        end
+        isempty(couplings) && error("No matching χ=$χ directories under $OBF_MPS_ROOT")
+        println("Collecting λ = $couplings")
+        tasklis = [(L, τ_idx, λ, χ) for λ in couplings]
 
         println("Total tasks: $(length(tasklis))")
         println("Number of workers: $(nworkers())")
         println("\nStarting parallel processing...")
-        results = pmap(samples_collect, tasklis; batch_size = 1)
-        for (L, λ, ind, χ) in tasklis
-            data_process(L, ind, λ, χ)
+        pmap(tasklis; batch_size = 1) do task
+            samples_collect(task...)
+            process_data(task...)
+            nothing
         end
     elseif mode == 2
         L = parse(Int64, ARGS[2])
@@ -223,20 +263,24 @@ else
         indexlis = collect(index_start:index_end)
 
 
-        λlis_local = [0.0]
+        λlis_local = [something(selected_lambda, 0.0)]
+        println("λ = $(only(λlis_local)), output root = $OBF_MPS_ROOT")
         println("=== Parallel Sample Generation (MPS) ===")
         println("L = $L, τ_idx = $τ_idx, χ = $χ")
         println("Sample index range: $(indexlis[1]) - $(indexlis[end])")
         println("Total tasks: $(length(indexlis))")
         println("Number of workers: $(nworkers())")
 
+        for λ in λlis_local
+            mkpath("$OBF_MPS_ROOT/L$(L)/gammaind$(τ_idx)/λ$(λ)/chi$(χ)")
+        end
         # create task list
         taskslis =
             [(L, τ_idx, λ, indexlis[i], χ) for λ in λlis_local for i in eachindex(indexlis)]
 
-        # use pmap for parallel processing
+        # Long trajectories need one seed per dispatch for load balancing.
         println("\nStarting parallel processing...")
-        results = pmap(process_task, taskslis; batch_size = 50)
+        results = pmap(process_task, taskslis; batch_size = 1)
 
         # count successes and failures
         failed_tasks = [

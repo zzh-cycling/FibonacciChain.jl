@@ -2157,6 +2157,7 @@ function bulk_evolution(
     measure_config::MeasureConfig,
     samples::Union{Nothing,BitMatrix} = nothing;
     normalized::Bool = true,
+    skip_identity_layers::Bool = false,
 ) where {AT<:AbstractAnyonBasis}
 
     # ---------- Sample decided according to mode ----------
@@ -2174,6 +2175,7 @@ function bulk_evolution(
             measure_config;
             cutoff = cutoff,
             maxdim = maxdim,
+            skip_identity_layers = skip_identity_layers,
         )
     elseif mode == :sample
         return _sample_measure_mps(
@@ -2184,6 +2186,7 @@ function bulk_evolution(
             measure_config;
             cutoff = cutoff,
             maxdim = maxdim,
+            skip_identity_layers = skip_identity_layers,
             normalized = normalized,
         )
     end
@@ -2221,6 +2224,7 @@ function _born_measure_mps(
     measure_config::MeasureConfig;
     cutoff::Float64 = 1e-10,
     maxdim::Int = 100,
+    skip_identity_layers::Bool = false,
 ) where {AT<:AbstractAnyonBasis}
 
     n_cols = _samples_per_layer(model)  # Use max samples per layer
@@ -2267,12 +2271,27 @@ function _born_measure_mps(
 
     operator_cache = Dict{Tuple{Int,Float64},_MPSMeasurementLayerOperators}()
 
+    # Only the normalized OBF protocol can omit the scalar Kraus factors.
+    identity_layers = skip_identity_layers && model isa AnyonModel{SpinHalf,:OBF} ?
+        [iszero(last(_obtain_measurement_config(model, layer, τ))) for layer in 1:n_layers] :
+        nothing
     for period = 1:Δt
         # Apply all layers in this period
         for layer = 1:n_layers
             global_layer_idx = (period - 1) * n_layers + layer
             # Apply τ_eff only on the last layer of the last period
             τ_current = (period == Δt && layer == n_layers && enable_τ_eff) ? τ/2 : τ
+
+            if identity_layers !== nothing && identity_layers[layer]
+                cols = _get_sample_column_indices(model, global_layer_idx)
+                for col in cols
+                    draw = rand(rng)
+                    verbose && @show draw
+                    samples[global_layer_idx, col] = draw >= 0.5
+                end
+                sample_free_energy[global_layer_idx] = length(cols) * log(2)
+                continue
+            end
 
             # Include the strength in the key so the final half-strength layer
             # never reuses a full-strength operator. OBF has 14 distinct phases.
@@ -2362,6 +2381,7 @@ function _sample_measure_mps(
     measure_config::MeasureConfig;
     cutoff::Float64 = 1e-10,
     maxdim::Int = 100,
+    skip_identity_layers::Bool = false,
     normalized::Bool = true,
     compute_entropy::Bool = true,
     operator_cache::Union{Nothing,Vector{_MPSMeasurementLayerOperators}} = nothing,
@@ -2408,6 +2428,11 @@ function _sample_measure_mps(
 
             # Read samples from correct column indices for this layer
             col_indices = _get_sample_column_indices(model, global_layer_idx)
+            if skip_identity_layers && normalized && model isa AnyonModel{SpinHalf,:OBF} &&
+               iszero(last(_obtain_measurement_config(model, global_layer_idx, τ_current)))
+                sample_free_energy[global_layer_idx] = length(col_indices) * log(2)
+                continue
+            end
             layer_sample = BitVector(samples[global_layer_idx, col_indices])
 
             outcome = _apply_measurement_layer_mps(
@@ -2677,8 +2702,10 @@ Calculate entanglement entropy of MPS state with bipartition at bond b.
 function ee_mps(ψ::MPS, b::Int)
     @assert 1 ≤ b < length(ψ) "Bond index b must be in the range [1, N-1]"
     # Perform SVD at bond b
-    ψ = orthogonalize(ψ, b)
-    # U, S, V = svd(ψ[b], linkind(ψ, b-1), siteind(ψ, b))
+    return _center_entropy(orthogonalize(ψ, b), b)
+end
+
+function _center_entropy(ψ::MPS, b::Int)
     U, S, V = svd(ψ[b], (linkinds(ψ, b-1)..., siteinds(ψ, b)...))
     # 
     # Calculate entanglement entropy from singular values
@@ -2728,10 +2755,12 @@ true
 """
 function anyon_eelis(model::AnyonModel, ψ::MPS)
     N = model.N
-    splitlis=Vector(1:(N-1))
-    EE_lis=zeros(length(splitlis))
+    EE_lis = zeros(N-1)
+    # Move the center once along the chain, keeping the input gauge intact.
+    work = copy(ψ)
     for m in eachindex(EE_lis)
-        EE_lis[m]=ee_mps(ψ, splitlis[m])
+        orthogonalize!(work, m)
+        EE_lis[m] = _center_entropy(work, m)
     end
     return EE_lis
 end

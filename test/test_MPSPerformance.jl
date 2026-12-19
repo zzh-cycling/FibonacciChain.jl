@@ -211,3 +211,144 @@ end
         @test abs(inner(actual, expected))^2 ≈ 1 atol=1e-12
     end
 end
+
+@testset "OBF scalar layers preserve the Born record and replay" begin
+    L = 8  # unequal numbers of events in the three sublattices
+    model = AnyonModel(SpinHalf(), L; model_type=:OBF, λ=0.0, pbc=true)
+    ψ, sites = evenparity_mps(L)
+    config(mode) = MeasureConfig(τ=0.8, t₂=3, mode=mode, rng=MersenneTwister(12),
+        cutoff=0.0, maxdim=16, enable_τ_eff=true)
+    slow, fast = config(:Born), config(:Born)
+    expected = bulk_evolution(model, sites, ψ, slow)
+    actual = bulk_evolution(model, sites, ψ, fast; skip_identity_layers=true)
+    @test actual.samples == expected.samples
+    @test rand(slow.rng) == rand(fast.rng)
+    @test actual.free_energys ≈ expected.free_energys atol=2e-6
+    @test actual.entanglement_entropys ≈ expected.entanglement_entropys atol=2e-6
+    @test abs(inner(actual.state, expected.state))^2 ≈ 1 atol=1e-11
+    for row in axes(actual.samples, 1)
+        row % 7 == 0 && continue
+        cols = FibonacciChain._get_sample_column_indices(model, row)
+        @test actual.free_energys[row] == Float32(length(cols) * log(2))
+    end
+    replay = bulk_evolution(model, sites, ψ, config(:sample), actual.samples;
+        skip_identity_layers=true)
+    @test abs(inner(actual.state, replay.state))^2 ≈ 1 atol=1e-11
+    @test replay.free_energys ≈ actual.free_energys atol=2e-6
+    original = deepcopy(actual.state)
+    @test anyon_eelis(model, actual.state) ≈ [ee_mps(original, b) for b in 1:L-1] atol=1e-11
+    @test all(actual.state[j] == original[j] for j in 1:L)
+end
+
+include(joinpath(@__DIR__, "../exm/Born_OBF/obf_array_mps.jl"))
+
+@testset "OBF real array backend with nonzero coupling" begin
+    function dense_obf_state(A)
+        block = _obf_left(A[1])
+        for j in 2:length(A)
+            block = reshape(block * _obf_right(A[j]), :, size(A[j], 3))
+        end
+        return vec(block)
+    end
+    for (L, λ, χ, half) in ((6, 0.5, 8, true), (8, 1.0, 16, false), (8, 0.5, 4, true))
+        model = AnyonModel(SpinHalf(), L; model_type=:OBF, λ, pbc=true)
+        ψ, sites = evenparity_mps(L)
+        config(mode) = MeasureConfig(τ=asinh(1.0), mode=mode, t₂=3,
+            maxdim=χ, cutoff=1e-12, enable_τ_eff=half, rng=MersenneTwister(41))
+        slow, fast = config(:Born), config(:Born)
+        old = bulk_evolution(model, sites, ψ, slow)
+        new = obf_array_mps(model, fast)
+        @test old.samples == new.samples
+        @test rand(slow.rng) == rand(fast.rng)
+        @test maximum(A -> size(A, 3), new.tensors) <= χ
+        x = dense_obf_state(new.tensors)
+        @test norm(x) ≈ 1 atol=1e-11
+        y = vec(Array(prod(old.state), sites...))
+        @test abs(dot(x, y))^2 ≈ 1 atol=1e-8
+        @test new.free_energys ≈ old.free_energys atol=2e-5
+        @test new.entanglement_entropys ≈ old.entanglement_entropys atol=2e-5
+        @test new.final_EElis ≈ anyon_eelis(model, old.state) atol=2e-5
+        replay = obf_array_mps(model, config(:sample), new.samples)
+        @test dense_obf_state(replay.tensors) ≈ x atol=1e-12
+        @test replay.entanglement_entropys == new.entanglement_entropys
+        if χ >= 2^(L÷2)
+            expected = prod(ψ)
+            for row in axes(new.samples, 1)
+                τ = row == size(new.samples, 1) && half ? fast.τ/2 : fast.τ
+                positions, layer, u = FibonacciChain._obtain_measurement_config(model, row, τ)
+                for i in positions
+                    op = measurement_operator_mps(layer, sites, i, u, new.samples[row, i])
+                    expected = apply(op, expected)
+                    expected /= norm(expected)
+                end
+            end
+            @test abs(dot(x, vec(Array(expected, sites...))))^2 ≈ 1 atol=1e-9
+        else
+            reference = bulk_evolution(model, sites, ψ, config(:sample), new.samples)
+            @test replay.free_energys ≈ reference.free_energys atol=2e-5
+        end
+    end
+end
+
+@testset "OBF parity blocks share one Schmidt budget" begin
+    # A fixed half-cap per sector would discard the second even direction.
+    function kept(χ, cutoff)
+        config = MeasureConfig(τ=0.5, t₂=1, cutoff=cutoff, maxdim=χ)
+        ρ = (diagm([0.01, 0.2, 0.6]), diagm([0.04, 0.15]))
+        U = _obf_parity_basis(ρ, (3, 2), config)
+        return map(M -> size(M, 2), U)
+    end
+    @test kept(2, 1e-12) == (2, 0)
+    @test kept(3, 1e-12) == (2, 1)
+    @test kept(5, 0.051) == (2, 1)
+    @test kept(5, 0.049) == (2, 2)
+end
+
+@testset "OBF parity MPS, Born and fixed records" begin
+    # Expand in the X basis, with the first site varying fastest.
+    function expand_x(tensors)
+        state = ones(1, 1)
+        for x in tensors
+            d, k = size(x.data)
+            local_tensor = zeros(d, 2, k)
+            for r in 1:k, l in 1:d
+                bit = xor(l > x.left_even, r > x.right_even)
+                local_tensor[l, 1+bit, r] = x.data[l,r]
+            end
+            state = reshape(state * reshape(local_tensor, d, :), :, k)
+        end
+        return vec(state)
+    end
+    for (L, λ, χ, half) in ((6, 0.5, 8, true), (8, 1.0, 16, false),
+                            (8, 0.5, 5, true), (6, 0.0, 1, false))
+        model = AnyonModel(SpinHalf(), L; model_type=:OBF, λ, pbc=true)
+        cfg(mode) = MeasureConfig(τ=asinh(1.0), mode=mode, t₂=3, maxdim=χ,
+            cutoff=1e-12, enable_τ_eff=half, rng=MersenneTwister(41))
+        c1, c2 = cfg(:Born), cfg(:Born)
+        plain = obf_array_mps(model, c1)
+        result = obf_array_mps(model, c2; parity=true)
+        @test rand(c1.rng) == rand(c2.rng)
+        @test result.samples == plain.samples
+        @test result.free_energys ≈ plain.free_energys atol=2e-5
+        @test result.entanglement_entropys ≈ plain.entanglement_entropys atol=2e-5
+        @test result.final_EElis ≈ plain.final_EElis atol=2e-5
+        A = result.tensors
+        @test all(size(x.data, 2) <= χ for x in A)
+        @test all(A[j].right_even == A[j+1].left_even for j in 1:L-1)
+        ψx = expand_x(A)
+        @test norm(ψx) ≈ 1 atol=1e-11
+        @test all(iszero(ψx[i+1]) for i in 0:2^L-1 if isodd(count_ones(i)))
+        H = [1.0 1.0; 1.0 -1.0] / sqrt(2)
+        ψz = reduce(kron, fill(H, L)) * ψx
+        ref = ones(1, 1)
+        for x in plain.tensors
+            ref = reshape(ref * _obf_right(x), :, size(x, 3))
+        end
+        @test abs(dot(ψz, vec(ref)))^2 ≈ 1 atol=1e-8
+        replay = obf_array_mps(model, cfg(:sample), result.samples; parity=true)
+        @test expand_x(replay.tensors) ≈ ψx atol=1e-12
+        @test replay.entanglement_entropys == result.entanglement_entropys
+        plain_replay = obf_array_mps(model, cfg(:sample), result.samples)
+        @test replay.free_energys ≈ plain_replay.free_energys atol=2e-5
+    end
+end

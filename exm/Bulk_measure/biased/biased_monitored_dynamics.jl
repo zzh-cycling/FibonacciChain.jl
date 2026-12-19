@@ -179,6 +179,29 @@ end
 # Uniform weights can round to ESS=N-eps; do not consume an extra resampling draw.
 _biased_should_resample(ess,n,threshold) = ess < threshold*n - 100eps(Float64)*n
 
+# Specialize the inner loop on the actual state and workspace types. A
+# reference insertion can change the state shape between periods.
+function _biased_serial_layer!(states, projector_maps, sites, layer_amplitudes,
+    layer_field, rng, counts, record_free_energy, logweights, parity,
+    samples, layer, projected, plus, minus)
+    log_probability = Ref(0.0)
+    for (column, site) in enumerate(sites), particle in eachindex(states)
+        state = states[particle]
+        gate = projector_maps[site]
+        @inbounds for r in axes(state,2), i in eachindex(gate.targets)
+            projected[i,r] = gate.diagonal[i]*state[i,r] +
+                gate.offdiagonal[i]*state[gate.targets[i],r]
+        end
+        outcome, logC = _biased_smc_step!(rng, state, projected, plus, minus,
+            layer_amplitudes, layer_field; log_probability)
+        record_free_energy[particle] -= log_probability[]
+        counts[parity, particle] += outcome
+        samples[layer, column, particle] = outcome == -1
+        logweights[particle] += logC
+    end
+    return nothing
+end
+
 function _biased_parallel_layer!(states,maps,sites,amplitudes,field,rng,counts,costs,logweights,parity)
     n=length(states)
     # Same draw order as the serial site-then-particle loop.
@@ -275,7 +298,6 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     samples = falses(2t, L÷2, nparticles)
     counts = zeros(Int, 2, nparticles)
     record_free_energy = zeros(nparticles)
-    log_probability = Ref(0.0)
     weights = fill(inv(nparticles), nparticles)
     uniform_logweight = -log(nparticles)
     logweights = fill(uniform_logweight, nparticles)
@@ -301,20 +323,9 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
             samples[layer,:,:]=_biased_parallel_layer!(states,projector_maps,parity:2:L,
                 layer_amplitudes,layer_field,rng,counts,record_free_energy,logweights,parity)
         else
-        for site in parity:2:L, particle in eachindex(states)
-            state = states[particle]
-            gate = projector_maps[site]
-            @inbounds for column in axes(state,2), i in eachindex(gate.targets)
-                projected[i,column] = gate.diagonal[i]*state[i,column] +
-                    gate.offdiagonal[i]*state[gate.targets[i],column]
-            end
-            outcome, logC = _biased_smc_step!(rng, state, projected, plus, minus,
-                layer_amplitudes, layer_field; log_probability)
-            record_free_energy[particle] -= log_probability[]
-            counts[parity, particle] += outcome
-            samples[layer, (site-parity)÷2+1, particle] = outcome == -1
-            logweights[particle] += logC
-        end
+            _biased_serial_layer!(states, projector_maps, parity:2:L, layer_amplitudes,
+                layer_field, rng, counts, record_free_energy, logweights, parity,
+                samples, layer, projected, plus, minus)
         end
 
         shift = maximum(logweights)

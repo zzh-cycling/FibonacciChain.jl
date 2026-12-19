@@ -2,6 +2,7 @@ using FibonacciChain
 using JLD2
 using LinearAlgebra
 using Random
+isdefined(@__MODULE__, :_reference_pair_entropies) || include("../reference_pair.jl")
 
 struct _StaggeredGateMap
     j2::Vector{Int}
@@ -395,11 +396,11 @@ function staggered_reference_sample(
 
     for time in warmup:total
         if time == warmup
-            current = reshape(add_reference_qubits(model, vec(current), x1), dimension, :)
+            current = _copy_reference_bit(current, [Bool(path[L-x1+1]) for path in basis])
             buffer = similar(current)
         end
         if time == warmup + separation
-            current = reshape(add_reference_qubits(model, vec(current), x2), dimension, :)
+            current = _copy_reference_bit(current, [Bool(path[L-x2+1]) for path in basis])
             buffer = similar(current)
         end
         time == total && break
@@ -412,9 +413,7 @@ function staggered_reference_sample(
     end
 
     state = vec(current)
-    s1 = ee(reference_rdm(model, [1], state))
-    s2 = ee(reference_rdm(model, [2], state))
-    s12 = ee(reference_rdm(model, [1, 2], state))
+    s1, s2, s12 = _reference_pair_entropies(current)
     return (;
         L=Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
         seed, warmup, separation, final_periods, x1, x2,
@@ -455,10 +454,9 @@ function _staggered_final_observables(model, joint_state, Y)
         w > 0 || continue
         y_expectation_by_reference[reference] = real(dot(ψ, Y * ψ)) / w
         ψ_normalized = ψ ./ sqrt(w)
-        for (index, x) in enumerate(subsystem_sizes)
-            final_subsystem_entropy[index, reference] =
-                ee(anyon_rdm(model, collect(1:x), ψ_normalized))
-        end
+        # Each normalized reference block is pure. The two encoded RDMs
+        # share their nonzero spectrum, so form only the smaller side.
+        final_subsystem_entropy[:, reference] = anyon_eelis(model, ψ_normalized)
     end
     y_expectation = sum(
         w * y for (w, y) in zip(reference_weights, y_expectation_by_reference) if !isnan(y)
@@ -553,9 +551,11 @@ channel, so its bits are complemented when calling the native measurement map.
 For finite strengths no larger than `qr_block_strength`, QR is performed on
 blocks of Kraus maps whose summed strength stays within that bound. Every
 period ends at a QR boundary. The bound limits the block condition number to
-at most `exp(qr_block_strength)`. Set it to zero to use QR after each local
-factor. Projective circuits and larger strengths also use the local-factor
-path, which subdivides finite strengths into factors of strength at most one.
+at most `exp(qr_block_strength)`. Set it to zero to use QR after each finite
+local factor. In mixed projective circuits and at larger strengths, finite
+gates are subdivided into factors of strength at most one. Each commuting
+projective layer is treated as one orthogonal projector before rank detection
+and QR, to avoid amplifying nullspace roundoff between projectors.
 These are running QR estimates, not finite-time singular-value exponents.
 `terminal_half_strength=true` halves only the last layer's strength, for replay
 of records generated with the legacy terminal boundary convention.
@@ -665,40 +665,48 @@ function staggered_lyapunov_spectrum(
                 end
                 continue
             end
-            # Subdivision keeps every finite local factor well-conditioned and
-            # avoids the native τ >= 100 projective sentinel for finite λ.
-            n_substeps = isinf(λ) ? 1 : max(1, ceil(Int, λ))
-            δ = isinf(λ) ? 1000.0 : Float64(λ / n_substeps)
-            correction = isinf(λ) ? 0.0 :
-                (log1p(exp(-2δ)) - log1p(exp(-2λ)) / n_substeps) / 2
+            if isinf(λ)
+                # All gates in this layer commute. Intermediate QR can promote
+                # nullspace roundoff to a spurious unit vector.
+                buffer = similar(states)
+                for (column, site) in enumerate(sites)
+                    sign = !samples[n_layers*(step-1)+layer, column]
+                    gate = _staggered_gate_map(gate_cache, basis, model, site, 1000.0, sign)
+                    _apply_staggered_gate!(buffer, states, gate)
+                    states, buffer = buffer, states
+                end
+                # SVD determines the rank only. Preserve the ordered QR flag.
+                retained = count(>(rank_rtol), svdvals(states))
+                local_log_stretches[retained+1:k_now, step] .= -Inf
+                k_now = retained
+                states = states[:, 1:k_now]
+                k_now == 0 && break
+                factor = qr!(states)
+                stretches = abs.(diag(factor.R))
+                all(>(rank_rtol), stretches) ||
+                    error("Unresolved leading QR flag at period $step, layer $layer; increase precision or check rank_rtol")
+                local_log_stretches[1:k_now, step] .+= log.(stretches)
+                states = Matrix(factor.Q)
+                continue
+            end
+            # Subdivide finite strengths to avoid the τ >= 100 sentinel.
+            n_substeps = max(1, ceil(Int, λ))
+            δ = Float64(λ / n_substeps)
+            correction = (log1p(exp(-2δ)) - log1p(exp(-2λ)) / n_substeps) / 2
             for (column, site) in enumerate(sites)
                 sign = !samples[n_layers*(step-1)+layer, column]
                 gate = _staggered_gate_map(gate_cache, basis, model, site, δ, sign)
                 for _ in 1:n_substeps
                     propagated = similar(states)
                     _apply_staggered_gate!(propagated, states, gate)
-                    if isinf(λ)
-                        # SVD determines rank only; rotating/sorting the QR flag
-                        # would invalidate accumulated directional stretches.
-                        retained = count(>(rank_rtol), svdvals(propagated))
-                        local_log_stretches[retained+1:k_now, step] .= -Inf
-                        k_now = retained
-                        states = propagated[:, 1:k_now]
-                        k_now == 0 && break
-                    end
-                    factor = qr(propagated[:, 1:k_now])
+                    factor = qr!(propagated)
                     stretches = abs.(diag(factor.R))
                     all(isfinite, stretches) && minimum(stretches) > 0 ||
                         error("Numerical QR breakdown at period $step, site $site")
-                    if isinf(λ) && minimum(stretches) <= rank_rtol
-                        error("Unresolved leading QR flag at period $step, site $site; increase precision or check rank_rtol")
-                    end
                     local_log_stretches[1:k_now, step] .+= log.(stretches) .+ correction
-                    states = Matrix(factor.Q)[:, 1:k_now]
+                    states = Matrix(factor.Q)
                 end
-                k_now == 0 && break
             end
-            k_now == 0 && break
         end
         if block_strength > 0
             states, scratch = _staggered_block_qr!(states, scratch, log_stretches)
@@ -724,7 +732,9 @@ function staggered_lyapunov_spectrum(
         free_energy_spectrum = -lyapunov_exponents,
         numerical_rank, rank_rtol = Float64(rank_rtol),
         frame_seed = Int(seed),
-        method = block_qr ? "running_QR_estimates_per_bounded_block" : "running_QR_estimates_per_local_factor",
+        method = block_qr ? "running_QR_estimates_per_bounded_block" :
+            any(isinf, λ_layers) ? "running_QR_per_projective_layer_and_finite_substep" :
+            "running_QR_estimates_per_local_factor",
         missing_value_convention = "-Inf: projective numerical rank loss; NaN is not a collapsed direction",
         sector, sector_dimension, sector_leakage, final_frame = states,
     )

@@ -125,3 +125,21 @@ end
         @test isnan(replay.logZ)
     end
 end
+
+@testset "Staggered local MPS probabilities and prefix replay" begin
+    L, t = 6, 3
+    args = (L, 0.9, 0.4, t)
+    exact = simulate_staggered_ssb(args...; seed=31)
+    mps = simulate_staggered_ssb_mps(args...; seed=31, cutoff=0.0, maxdim=32)
+    @test mps.outcomes == exact.samples
+    @test mps.sample_free_energy ≈ exact.sample_free_energy atol=1e-6
+    @test mps.reference_entropy ≈ exact.reference_entropy atol=1e-10
+    @test mps.final_subsystem_entropy ≈ exact.final_subsystem_entropy atol=1e-7
+    @test mps.max_discarded_weight < 1e-10
+    compressed = simulate_staggered_ssb_mps(args...; seed=31, maxdim=3)
+    replay = simulate_staggered_ssb_mps(args...; seed=31, maxdim=3,
+        outcomes=compressed.outcomes[1:2, :])
+    @test replay.outcomes == compressed.outcomes
+    @test replay.sample_free_energy ≈ compressed.sample_free_energy atol=1e-10
+    @test replay.max_discarded_weight ≈ compressed.max_discarded_weight atol=1e-10
+end
