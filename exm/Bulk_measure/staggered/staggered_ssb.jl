@@ -4,70 +4,85 @@ using LinearAlgebra
 using Random
 isdefined(@__MODULE__, :_reference_pair_entropies) || include("../reference_pair.jl")
 
+isdefined(@__MODULE__, :_FibPathBlocks) || include("../fibonacci_path_blocks.jl")
+
 struct _StaggeredGateMap
-    j2::Vector{Int}
-    w1::Vector{Float64}
-    w2::Vector{Float64}
+    blocks::_FibPathBlocks
+    a::Float64
+    b::Float64
+    d::Float64
+    vacuum::Float64
+    tau::Float64
 end
 
 """
     StaggeredGateCache(L)
 
-Cache Fibonacci measurement maps for a periodic chain of length `L`. Pass it
-as `gate_cache` to reuse the maps across trajectories and Lyapunov replays in
-the same process. Maps are built on first use and shared across frame columns.
+Share the fusion-path blocks across all strengths, signs and frame columns.
+Only the five scalar coefficients depend on the measurement parameters.
 """
 struct StaggeredGateCache
     L::Int
+    blocks::Dict{Int,_FibPathBlocks}
     maps::Dict{Tuple{Int,Float64,Bool},_StaggeredGateMap}
     lock::ReentrantLock
 end
 
-StaggeredGateCache(L::Integer) = StaggeredGateCache(Int(L), Dict(), ReentrantLock())
+StaggeredGateCache(L::Integer) = StaggeredGateCache(Int(L), Dict(), Dict(), ReentrantLock())
 
 function _staggered_gate_map(cache, basis, model, site, strength, sign)
     lock(cache.lock) do
         get!(cache.maps, (site, strength, sign)) do
-            j2 = Vector{Int}(undef, length(basis))
-            w1, w2 = zeros(length(basis)), zeros(length(basis))
-            j2 .= eachindex(basis)
-            for i in eachindex(basis)
-                result = measure_basismap(model, strength, basis[i], site, sign)
-                w1[i] = result.w1
-                if !iszero(result.w2)
-                    target = searchsortedfirst(basis, result.s2)
-                    # A Fibonacci gate flips only the middle bit, so there is
-                    # at most one off-diagonal input per output basis state.
-                    j2[target], w2[target] = i, result.w2
-                end
+            blocks = get!(cache.blocks,site) do
+                _fib_path_blocks(basis,cache.L,site)
             end
-            return _StaggeredGateMap(j2, w1, w2)
+            gate(rows) = measure_basismap(model, Float64(strength), basis[first(rows)], site, sign)
+            zero = gate(blocks.zero)
+            _StaggeredGateMap(blocks, zero.w1, zero.w2, gate(blocks.one).w1,
+                gate(blocks.vacuum).w1, gate(blocks.tau).w1)
         end
     end
 end
 
 function _apply_staggered_gate!(out, states, gate::_StaggeredGateMap)
-    (; j2, w1, w2) = gate
-    @inbounds for column in axes(states, 2), i in eachindex(j2)
-        out[i, column] = w1[i] * states[i, column] + w2[i] * states[j2[i], column]
+    (; blocks, a, b, d, vacuum, tau) = gate
+    @inbounds for r in axes(states, 2)
+        @simd for k in eachindex(blocks.zero)
+            i, j = blocks.zero[k], blocks.one[k]
+            x, y = states[i,r], states[j,r]
+            out[i,r] = a*x + b*y
+            out[j,r] = d*y + b*x
+        end
+        @simd for k in eachindex(blocks.vacuum)
+            i = blocks.vacuum[k]
+            out[i,r] = vacuum*states[i,r]
+        end
+        @simd for k in eachindex(blocks.tau)
+            i = blocks.tau[k]
+            out[i,r] = tau*states[i,r]
+        end
     end
     return out
 end
 
-function _staggered_block_qr!(states, scratch, log_stretches)
-    factor = qr!(states)
+function _staggered_layer_gates(cache, basis, model, strengths, layer_sites)
+    map(strengths, layer_sites) do strength, sites
+        iszero(strength) && return nothing
+        ntuple(sign -> [_staggered_gate_map(cache, basis, model, site, strength, sign == 2)
+            for site in sites], 2)
+    end
+end
+
+function _staggered_block_qr!(states, reflectors, log_stretches)
+    # The real frame is tall and thin. Form Q in place after reading diag(R).
+    LinearAlgebra.LAPACK.geqrf!(states, reflectors)
     for i in axes(states, 2)
-        stretch = abs(factor.factors[i,i])
+        stretch = abs(states[i,i])
         isfinite(stretch) && stretch > 0 || error("Numerical QR breakdown in a finite-strength block")
         log_stretches[i] += log(stretch)
     end
-    # Apply the implicit Q to a thin identity, reusing the other frame buffer.
-    fill!(scratch, 0.0)
-    for i in axes(scratch, 2)
-        scratch[i,i] = 1.0
-    end
-    lmul!(factor.Q, scratch)
-    return scratch, states
+    LinearAlgebra.LAPACK.orgqr!(states, reflectors)
+    return nothing
 end
 
 function _staggered_reference_entropy!(reference_entropy, sector_probabilities, time, states)
@@ -106,8 +121,8 @@ function _staggered_layer_metadata(λ_layers, layer_sites)
         time_unit="complete_three_layer_period", layer_order="mod3_1_2_0")
 end
 
-function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, strength, sites,
-    record, index, rng, samples, layer_gates = nothing)
+function _staggered_evolve_layer!(states, buffer, strength, sites,
+    record, index, rng, samples, layer_gates)
     if iszero(strength)
         # Both outcomes are I/√2, so the normalized conditional state is unchanged.
         for event in eachindex(sites)
@@ -122,9 +137,7 @@ function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, stre
     for (event, site) in enumerate(sites)
         use_complement = false
         if isnothing(samples)
-            gate = isnothing(layer_gates) ?
-                _staggered_gate_map(gate_cache, basis, model, site, strength, false) :
-                layer_gates[1][event]
+            gate = layer_gates[1][event]
             _apply_staggered_gate!(buffer, states, gate)
             p₀ = sum(abs2, buffer)
             suppressed_vacuum = rand(rng) < p₀
@@ -133,17 +146,13 @@ function _staggered_evolve_layer!(states, buffer, gate_cache, basis, model, stre
                 if complement_scale > 0
                     use_complement = true
                 else
-                    gate = isnothing(layer_gates) ?
-                        _staggered_gate_map(gate_cache, basis, model, site, strength, true) :
-                        layer_gates[2][event]
+                    gate = layer_gates[2][event]
                     _apply_staggered_gate!(buffer, states, gate)
                 end
             end
         else
             suppressed_vacuum = samples[index, event]
-            gate = isnothing(layer_gates) ?
-                _staggered_gate_map(gate_cache, basis, model, site, strength, !suppressed_vacuum) :
-                layer_gates[suppressed_vacuum ? 1 : 2][event]
+            gate = layer_gates[suppressed_vacuum ? 1 : 2][event]
             _apply_staggered_gate!(buffer, states, gate)
             probability = sum(abs2, buffer)
         end
@@ -232,6 +241,7 @@ function simulate_staggered_ssb(
 
     rng = MersenneTwister(seed)
     strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    gates = _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites)
     record = falses(record_size)
     sample_free_energy = zeros(n_layers*t)
     reference_entropy = zeros(t+1)
@@ -243,8 +253,8 @@ function simulate_staggered_ssb(
         for layer in eachindex(layer_sites)
             index = n_layers*(step-1) + layer
             states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                states, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
-                record, index, rng, samples)
+                states, buffer, strengths[layer], layer_sites[layer],
+                record, index, rng, samples, gates[layer])
         end
         _staggered_reference_entropy!(reference_entropy, sector_probabilities, step+1, states)
         isnothing(period_observer) || period_observer(step, vec(states))
@@ -311,19 +321,13 @@ function staggered_reference_warmup(
     buffer = similar(current)
     rng = MersenneTwister(seed)
     strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
-    gates = map(strengths, layer_sites) do strength, sites
-        iszero(strength) && return nothing
-        return ntuple(sign -> [
-            _staggered_gate_map(gate_cache, basis, model, site, strength, sign == 2)
-            for site in sites
-        ], 2)
-    end
+    gates = _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites)
     record = falses(record_size)
     sample_free_energy = zeros(n_layers * warmup)
     for time in 0:warmup-1, layer in eachindex(layer_sites)
         index = n_layers * time + layer
         current, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-            current, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
+            current, buffer, strengths[layer], layer_sites[layer],
             record, index, rng, samples, gates[layer])
     end
     return (;
@@ -347,11 +351,26 @@ Pass a previous result as `record` to replay its measurement outcomes. A shared
 staggered_reference_sample(L::Integer, λ_even::Real, λ_odd::Real, separation::Int, seed::Int; kwargs...) =
     staggered_reference_sample(L, (λ_odd, λ_even), separation, seed; kwargs...)
 
-function staggered_reference_sample(
-    L::Integer,
-    λ_layers::Tuple{Vararg{Real}},
-    separation::Int,
-    seed::Int;
+function staggered_reference_sample(L::Integer, λ_layers::Tuple{Vararg{Real}},
+    separation::Int, seed::Int; kwargs...)
+    return _staggered_reference_series(identity, L, λ_layers, (separation,), seed; kwargs...)
+end
+
+function _staggered_reference_steps!(current, times, layer_sites, data, samples, costs, rng, fixed)
+    buffer = similar(current)
+    for time in times, layer in eachindex(layer_sites)
+        index = length(layer_sites) * time + layer
+        current, buffer, costs[index] = _staggered_evolve_layer!(
+            current, buffer, data.strengths[layer], layer_sites[layer],
+            samples, index, rng, fixed, data.gates[layer])
+    end
+    return current
+end
+
+# Temporal probes at a given seed have identical histories up to R2.
+# Advance the one-reference state once. Each R2 insertion creates new
+# storage and uses a private RNG copy for its post-insertion circuit.
+function _staggered_reference_series(emit, L, λ_layers, separations, seed;
     warmup::Int,
     final_periods::Int,
     record = nothing,
@@ -360,13 +379,13 @@ function staggered_reference_sample(
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
     gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
-    min(warmup, separation, final_periods, seed) >= 0 ||
+    min(warmup, first(separations), final_periods, seed) >= 0 ||
         throw(ArgumentError("Times and seed must be nonnegative"))
     record !== nothing && warmup_data !== nothing &&
         throw(ArgumentError("Pass either record or warmup_data, not both"))
     n_layers = length(layer_sites)
-    total = warmup + separation + final_periods
-    record_size = (n_layers * total, L ÷ n_layers)
+    max_time = warmup + last(separations)
+    record_size = (n_layers * (max_time + final_periods), L ÷ n_layers)
     if record !== nothing
         size(record.samples) == record_size ||
             throw(DimensionMismatch("Record dimensions must be $record_size"))
@@ -380,48 +399,76 @@ function staggered_reference_sample(
 
     model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
     basis = anyon_basis(model)
-    dimension = length(basis)
-    current = reshape(copy(warmup_data.state), dimension, 1)
-    buffer = similar(current)
-    rng = copy(warmup_data.rng)
-    samples = falses(record_size)
-    sample_free_energy = zeros(n_layers * total)
-    if warmup > 0
-        prefix = 1:n_layers*warmup
-        samples[prefix, :] .= warmup_data.samples
-        sample_free_energy[prefix] .= warmup_data.sample_free_energy
-    end
-    x1 = separation == 0 ? 1 : L ÷ 2 + 1
     x2 = L ÷ 2 + 1
-
-    for time in warmup:total
-        if time == warmup
-            current = _copy_reference_bit(current, [Bool(path[L-x1+1]) for path in basis])
-            buffer = similar(current)
-        end
-        if time == warmup + separation
-            current = _copy_reference_bit(current, [Bool(path[L-x2+1]) for path in basis])
-            buffer = similar(current)
-        end
-        time == total && break
-        for layer in eachindex(layer_sites)
-            index = n_layers * time + layer
-            current, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                current, buffer, gate_cache, basis, model, warmup_data.strengths[layer], layer_sites[layer],
-                samples, index, rng, fixed_samples, warmup_data.gates[layer])
-        end
+    x1 = first(separations) == 0 ? 1 : x2
+    bits2 = [Bool(path[L-x2+1]) for path in basis]
+    bits1 = x1 == x2 ? bits2 : [Bool(path[L-x1+1]) for path in basis]
+    current = _copy_reference_bit(reshape(warmup_data.state,:,1), bits1)
+    rng = copy(warmup_data.rng)
+    prefix = falses(n_layers*max_time, L÷n_layers)
+    costs = zeros(n_layers*max_time)
+    prefix[1:n_layers*warmup,:] .= warmup_data.samples
+    costs[1:n_layers*warmup] .= warmup_data.sample_free_energy
+    start = warmup
+    result = nothing
+    for separation in separations
+        stop = warmup + separation
+        current = _staggered_reference_steps!(current, start:stop-1, layer_sites,
+            warmup_data, prefix, costs, rng, fixed_samples)
+        start = stop
+        total = stop + final_periods
+        samples = falses(n_layers*total,L÷n_layers)
+        sample_free_energy = zeros(n_layers*total)
+        rows = 1:n_layers*stop
+        @views samples[rows,:] .= prefix[rows,:]
+        @views sample_free_energy[rows] .= costs[rows]
+        pair = _copy_reference_bit(current, bits2)
+        pair = _staggered_reference_steps!(pair, stop:total-1, layer_sites, warmup_data,
+            samples, sample_free_energy, copy(rng), fixed_samples)
+        s1, s2, s12 = _reference_pair_entropies(pair)
+        result = emit((;
+            L=Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
+            seed, warmup, separation, final_periods, x1, x2,
+            layers_per_period=n_layers, insertion="copy", circuit="staggered",
+            enable_τ_eff=false, correlation=s1+s2-s12, reference_entropies=[s1, s2, s12],
+            state=vec(pair), samples, sample_free_energy, initial_state="all_zero_fusion_path",
+            sample_convention="true: suppressed vacuum channel; false: suppressed tau channel",
+        ))
     end
+    return result
+end
 
-    state = vec(current)
-    s1, s2, s12 = _reference_pair_entropies(current)
-    return (;
-        L=Int(L), _staggered_layer_metadata(λ_layers, layer_sites)...,
-        seed, warmup, separation, final_periods, x1, x2,
-        layers_per_period=n_layers, insertion="copy", circuit="staggered",
-        enable_τ_eff=false, correlation=s1+s2-s12, reference_entropies=[s1, s2, s12],
-        state, samples, sample_free_energy, initial_state="all_zero_fusion_path",
-        sample_convention="true: suppressed vacuum channel; false: suppressed tau channel",
-    )
+# Fibonacci rank of a legal open path is the sum of F_{k+2} for its
+# occupied bits k (counting from zero at the right). The periodic basis
+# is sorted, so the left rank advances by one at each prefix change.
+function _staggered_entropies!(entropies, basis, blocks, weights, L)
+    dim = size(blocks,1)
+    right = ones(Int,dim)
+    left = similar(right)
+    f, next = 1, 2
+    for n in 1:L-1
+        last, rows = -1, 0
+        @inbounds for i in eachindex(basis)
+            path = Int(basis[i])
+            prefix = path >> n
+            rows += prefix != last
+            last = prefix
+            left[i] = rows
+            right[i] += f * ((path >> (n-1)) & 1)
+        end
+        coeff = zeros(eltype(blocks), rows, next)
+        for r in axes(blocks,2)
+            weights[r] > 0 || continue
+            scale = inv(sqrt(weights[r]))
+            @inbounds for i in eachindex(basis)
+                coeff[left[i],right[i]] = blocks[i,r] * scale
+            end
+            rho = rows <= next ? coeff*coeff' : coeff'*coeff
+            entropies[L-n,r] = ee(rho)
+        end
+        f, next = next, f + next
+    end
+    return entropies
 end
 
 """
@@ -453,11 +500,8 @@ function _staggered_final_observables(model, joint_state, Y)
         reference_weights[reference] = w
         w > 0 || continue
         y_expectation_by_reference[reference] = real(dot(ψ, Y * ψ)) / w
-        ψ_normalized = ψ ./ sqrt(w)
-        # Each normalized reference block is pure. The two encoded RDMs
-        # share their nonzero spectrum, so form only the smaller side.
-        final_subsystem_entropy[:, reference] = anyon_eelis(model, ψ_normalized)
     end
+    _staggered_entropies!(final_subsystem_entropy, anyon_basis(model), blocks, reference_weights, L)
     y_expectation = sum(
         w * y for (w, y) in zip(reference_weights, y_expectation_by_reference) if !isnan(y)
     ) / sum(reference_weights)
@@ -634,10 +678,13 @@ function staggered_lyapunov_spectrum(
     )
     states = Matrix(factor.Q)[:, 1:k]
     scratch = block_qr ? similar(states) : states
+    reflectors = zeros(k)
     local_log_stretches = fill(-Inf, k, periods)
     numerical_rank = zeros(Int, periods)
     sector_leakage = sector == :all ? Float64[] : fill(NaN, periods)
 
+    strengths = map(Float64, λ_layers)
+    gates = block_qr ? _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites) : nothing
     for step in 1:periods
         k_now = size(states, 2)
         k_now == 0 && break
@@ -654,11 +701,12 @@ function staggered_lyapunov_spectrum(
             if block_qr
                 for (column, site) in enumerate(sites)
                     if block_strength + λ > qr_block_strength
-                        states, scratch = _staggered_block_qr!(states, scratch, log_stretches)
+                        _staggered_block_qr!(states, reflectors, log_stretches)
                         block_strength = 0.0
                     end
                     sign = !samples[n_layers*(step-1)+layer, column]
-                    gate = _staggered_gate_map(gate_cache, basis, model, site, Float64(λ), sign)
+                    gate = λ == strengths[layer] ? gates[layer][sign ? 2 : 1][column] :
+                        _staggered_gate_map(gate_cache, basis, model, site, Float64(λ), sign)
                     _apply_staggered_gate!(scratch, states, gate)
                     states, scratch = scratch, states
                     block_strength += λ
@@ -709,7 +757,7 @@ function staggered_lyapunov_spectrum(
             end
         end
         if block_strength > 0
-            states, scratch = _staggered_block_qr!(states, scratch, log_stretches)
+            _staggered_block_qr!(states, reflectors, log_stretches)
         end
         numerical_rank[step] = k_now
         if Y !== nothing && k_now > 0
@@ -806,6 +854,7 @@ function simulate_staggered_sector_lyapunov(
 
     rng = MersenneTwister(trajectory_seed)
     strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    gates = _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites)
     samples = falses(n_layers*t, L÷n_layers)
     sample_free_energy = zeros(n_layers*t)
     y_expectation_values = zeros(t)
@@ -814,8 +863,8 @@ function simulate_staggered_sector_lyapunov(
         for layer in eachindex(layer_sites)
             index = n_layers*(step-1) + layer
             states, buffer, sample_free_energy[index] = _staggered_evolve_layer!(
-                states, buffer, gate_cache, basis, model, strengths[layer], layer_sites[layer],
-                samples, index, rng, nothing)
+                states, buffer, strengths[layer], layer_sites[layer],
+                samples, index, rng, nothing, gates[layer])
         end
         state = vec(states)
         y_expectation_values[step] = real(dot(state, Y * state)) / sum(abs2, state)

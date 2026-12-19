@@ -17,7 +17,17 @@ function _biased_mps_initial(L,reference_charge;cutoff,maxdim)
     return joint,sites,Y,ref
 end
 
-function _biased_mps_event(rng,state,op_plus,op_minus,field,site,L;
+function _biased_mps_event(rng,state::_FibArrayMPS,op_plus,op_minus,field,site,L;
+    cutoff,maxdim,fixed_sample=nothing)
+    next,logC,cost,chosen,discarded = _fib_event(state,site,op_plus,op_minus;cutoff,maxdim) do np,nm
+        isapprox(np^2+nm^2,1;atol=1e-8) || error("MPS branch probabilities do not sum to one")
+        plus,correction = _biased_smc_choice(rng,np,nm,field)
+        (isnothing(fixed_sample) ? plus : !fixed_sample, correction)
+    end
+    return next,logC,cost,!chosen,discarded
+end
+
+function _biased_mps_event(rng,state::MPS,op_plus,op_minus,field,site,L;
     cutoff,maxdim,fixed_sample=nothing)
     if 1 < site < L
         work, plus, minus = _joint_bulk_candidates(state, site, op_plus, op_minus)
@@ -43,7 +53,7 @@ end
 """
     simulate_biased_smc_mps(L,t; gamma_even, gamma_odd=gamma_even, beta=0,
         nparticles=1000, ess_threshold=0.5, reference_charge=false,
-        cutoff=1e-12, maxdim=128, terminal_half_strength=false, seed=1)
+        cutoff=1e-12, maxdim=128, terminal_half_strength=false, seed=1, backend=:itensor)
 
 MPS population dynamics for the same globally tilted record ensemble as the
 exact SMC. `reference_charge=true` tags the y=1/tau projections with one passive
@@ -61,13 +71,18 @@ belongs to the full-horizon ensemble. Errors require independent populations.
 sectors only when `reference_charge=true`. `S_half` is conditional on that reference.
 `samples` optionally replays one complete record (`nparticles=1`); its logZ is
 NaN because a fixed record is not a Monte Carlo normalization estimate.
+Use `backend=:array` for real neighbor-conditioned evolution. Observers receive
+ITensorMPS snapshots and the returned states remain ITensorMPS objects.
+As in staggered MPS, `:array` removes the second occupation projection's
+truncation, so finite-bond-dimension correlations can differ.
 All returned states are in-memory only; omit `states` when saving replay data.
 """
 function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
     gamma_odd::Real=gamma_even,beta::Real=0,h=nothing,nparticles::Int=1000,
     ess_threshold::Real=0.5,seed::Integer=1,reference_charge::Bool=false,
     cutoff::Real=1e-12,maxdim::Int=128,terminal_half_strength::Bool=false,
-    samples=nothing,final_observables::Bool=true,period_observer=nothing)
+    samples=nothing,final_observables::Bool=true,period_observer=nothing,backend::Symbol=:itensor)
+    backend in (:itensor,:array) || throw(ArgumentError("expected :itensor or :array"))
     L>=4 && iseven(L) && t>=0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles>0 && 0<=ess_threshold<=1 || throw(ArgumentError("invalid population parameters"))
     isfinite(cutoff) && cutoff>=0 && maxdim>=1 || throw(ArgumentError("invalid truncation parameters"))
@@ -78,7 +93,7 @@ function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
     initial,sites,Y,ref=_biased_mps_initial(L,reference_charge;cutoff,maxdim)
     joint_sites=vcat([ref],sites)
     gates=Dict()
-    states=[deepcopy(initial) for _ in 1:nparticles]
+    states=backend==:array ? fill(_fib_array(initial),nparticles) : [deepcopy(initial) for _ in 1:nparticles]
     record=falses(2t,L÷2,nparticles)
     record_free_energy=zeros(nparticles)
     free_energy=zeros(t+1,nparticles)
@@ -106,10 +121,7 @@ function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
                 operators=get!(gates,(parity,lambda)) do
                     measured,layer_model,strength=FibonacciChain._obtain_measurement_config(
                         model,parity+1,min(Float64(lambda),1000.0))
-                    [(site,FibonacciChain._joint_measurement_operator_application(
-                        layer_model,sites,joint_sites,site,strength,true),
-                        FibonacciChain._joint_measurement_operator_application(
-                        layer_model,sites,joint_sites,site,strength,false)) for site in measured]
+                    _fib_operators(layer_model,sites,joint_sites,measured,strength,true,backend)
                 end
                 for (column,(site,op_plus,op_minus)) in enumerate(operators), particle in 1:nparticles
                     fixed=isnothing(samples) ? nothing : samples[layer,column]
@@ -120,7 +132,7 @@ function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
                     record_free_energy[particle]+=cost
                     logweights[particle]+=logC
                     max_discarded_weight=max(max_discarded_weight,discarded)
-                    max_bond_dimension=max(max_bond_dimension,maxlinkdim(state))
+                    max_bond_dimension=max(max_bond_dimension,_fib_maxdim(state))
                 end
                 shift=maximum(logweights)
                 weights=exp.(logweights.-shift)
@@ -131,7 +143,7 @@ function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
                 ess_history[layer]=inv(sum(abs2,weights))
                 if layer<2t && _biased_should_resample(ess_history[layer],nparticles,ess_threshold)
                     parents=_biased_systematic_parents(rng,weights)
-                    states=[deepcopy(states[parent]) for parent in parents]
+                    states=backend==:array ? states[parents] : [deepcopy(states[parent]) for parent in parents]
                     record=record[:,:,parents]
                     record_free_energy=record_free_energy[parents]
                     free_energy=free_energy[:,parents]
@@ -144,22 +156,20 @@ function simulate_biased_smc_mps(L::Int,t::Int;gamma_even::Real,
             end
         end
         for particle in 1:nparticles
-            rho=reference_rdm(model,states[particle]);rho./=real(tr(rho))
+            rho=_fib_history!(view(S_half,time+1,:,particle),states[particle],model,ref)
             reference_entropy[time+1,particle]=ee(rho)
             sector_probabilities[time+1,:,particle]=real.(diag(rho))
             free_energy[time+1,particle]=record_free_energy[particle]
-            for (r,branch) in enumerate(_staggered_mps_branches(states[particle],ref))
-                weight=real(inner(branch,branch))
-                weight>0 || continue
-                rmul!(branch,inv(sqrt(weight)))
-                S_half[time+1,r,particle]=ee_mps(branch,L÷2)
-            end
         end
         average_reference_entropy[time+1]=dot(weights,reference_entropy[time+1,:])
-        isnothing(period_observer) || period_observer(time,states,copy(weights))
+        if !isnothing(period_observer)
+            snapshot=backend==:array ? [_fib_itensor(x,joint_sites) for x in states] : states
+            period_observer(time,snapshot,copy(weights))
+        end
     end
+    backend==:array && (states=[_fib_itensor(x,joint_sites) for x in states])
     observables=final_observables ? [_staggered_mps_final(state,sites,Y,ref;
-        cutoff,maxdim=2maxdim) for state in states] : nothing
+        cutoff,maxdim=2maxdim,backend) for state in states] : nothing
     return (;L,t,gamma_even,gamma_odd,beta,seed,reference_charge,cutoff,maxdim,
         terminal_half_strength,states,samples=record,weights,record_free_energy,
         free_energy,reference_entropy,sector_probabilities,S_half,average_reference_entropy,

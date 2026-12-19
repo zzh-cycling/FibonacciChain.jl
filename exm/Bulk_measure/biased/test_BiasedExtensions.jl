@@ -143,3 +143,113 @@ end
     @test replay.sample_free_energy ≈ compressed.sample_free_energy atol=1e-10
     @test replay.max_discarded_weight ≈ compressed.max_discarded_weight atol=1e-10
 end
+
+@testset "Fibonacci charge transfer including illegal fusion paths" begin
+    L = 6
+    sites = siteinds("Qubit", L)
+    Y = topological_charge_mpo(sites; pbc=true)
+    P = FibonacciChain.fibonacci_constraint_projector_mpo(sites; pbc=true)
+    dense(op) = reshape(Array(foldr(*,op),prime.(sites)...,sites...),2^L,2^L)
+    y = dense(Y)
+    @test y ≈ transpose(y) atol=1e-13
+    @test y*y ≈ dense(P) + y atol=1e-12
+    # Include nonphysical components to distinguish P_fib from identity.
+    rng = MersenneTwister(51)
+    v = randn(rng,2^L)
+    v ./= norm(v)
+    psi = MPS(ITensor(reshape(v,ntuple(_ -> 2,L)),sites...), sites; cutoff=0.0)
+    npsi = [v[x+1] * ((x >> (j-1)) & 1) for x in 0:2^L-1, j in 1:L]
+    frame = (y + I / ((1+sqrt(5))/2)) * npsi / sqrt(5)
+    @test Matrix(Symmetric(_fib_occupation(psi),:L)) ≈ frame' * frame atol=1e-12
+end
+
+@testset "Fibonacci array MPS, finite χ and prefix replay" begin
+    args = (6, 0.9, 0.4, 3)
+    exact = simulate_staggered_ssb(args...; seed=31)
+    full = simulate_staggered_ssb_mps(args...; seed=31, cutoff=0.0, maxdim=32, backend=:array)
+    @test full.outcomes == exact.samples
+    @test full.sample_free_energy ≈ exact.sample_free_energy atol=1e-6
+    @test full.reference_entropy ≈ exact.reference_entropy atol=1e-10
+    @test full.occupation_correlation_tau ≈ exact.occupation_correlation_tau atol=1e-9
+    small = (seed=31, maxdim=3)
+    base = simulate_staggered_ssb_mps(args...; small...)
+    fast = simulate_staggered_ssb_mps(args...; small..., backend=:array)
+    replay = simulate_staggered_ssb_mps(args...; small..., backend=:array,
+        outcomes=fast.outcomes[1:2,:])
+    @test fast.max_discarded_weight > 1e-8
+    @test abs(fast.reference_density_matrix[1,2]) > 1e-8
+    for other in (base, replay)
+        @test other.outcomes == fast.outcomes
+        for key in (:reference_density_matrix, :S_half, :sample_free_energy, :I3,
+                    :max_discarded_weight, :final_subsystem_entropy)
+            @test getproperty(other,key) ≈ getproperty(fast,key) atol=1e-9
+        end
+    end
+end
+
+@testset "Fibonacci array SMC, genealogy and snapshots" begin
+    opts = (gamma_even=0.7, gamma_odd=0.4, beta=0.8, ess_threshold=1.0,
+            seed=31, terminal_half_strength=true)
+    for charge in (false,true)
+        initial = charge ? biased_reference_initial_state(4) : nothing
+        exact = simulate_biased_smc(4,2; opts..., nparticles=6, initial_state=initial)
+        snapshots = []
+        observe(t,states,w) = push!(snapshots, (t,states,w))
+        fast = simulate_biased_smc_mps(4,2; opts..., nparticles=6, reference_charge=charge,
+            cutoff=0.0, maxdim=64, backend=:array, period_observer=observe)
+        @test fast.samples == exact.samples
+        @test !isempty(fast.resampled_layers)
+        @test fast.resampled_layers == exact.resampled_layers
+        @test fast.logZ ≈ exact.logZ atol=1e-10
+        @test fast.weights ≈ exact.weights atol=1e-10
+        @test fast.record_free_energy ≈ exact.record_free_energy atol=1e-10
+        @test length(snapshots) == 3
+        @test all(x -> x[2] isa Vector{MPS}, snapshots)
+        @test fast.states isa Vector{MPS}
+        @test all(s -> isapprox(norm(s),1;atol=1e-12), fast.states)
+        if !charge
+            @test all(isnan,fast.S_half[:,2,:])
+        end
+        replay = simulate_biased_smc_mps(4,2; opts..., nparticles=1, samples=fast.samples[:,:,1],
+            reference_charge=charge, cutoff=0.0, maxdim=64, backend=:array, final_observables=false)
+        @test isnan(replay.logZ)
+        @test replay.record_free_energy[1] ≈ fast.record_free_energy[1] atol=1e-10
+    end
+end
+
+@testset "Fibonacci neighbor blocks at zero, weak and projective strength" begin
+    L = 6
+    model = AnyonModel(FibonacciAnyon(),L; pbc=true, measure_operator=:Antiferro)
+    sites = siteinds("Qubit",L)
+    s = sites[1:3]
+    rng = MersenneTwister(27)
+    v = randn(rng,8)
+    block = reshape(v,1,2,2,2,1)
+    for strength in (0.0,0.8,Inf), sign in (true,false)
+        gate = FibonacciChain.measurement_operator_mps(model,sites,2,strength,sign)
+        M = reshape(Array(gate,prime.(s)...,s...),8,8)
+        g = _fib_blocks(model,sites,strength,sign)
+        @test vec(_fib_bulk(block,g)) ≈ M*v atol=1e-14
+        strength > 0 && @test !iszero(M[3,1]) # 000 -> 010 changes bit parity
+    end
+end
+
+@testset "Shared SMC warmup preserves the terminal resampling boundary" begin
+    mktempdir() do dir
+        for final_periods in (0,2)
+            path = joinpath(dir,string(final_periods))
+            run_biased_correlation_scan(6,0.8,1.0,3,final_periods,[1,3],1:2,path;
+                nparticles=13,ess_threshold=1.0,bootstrap_samples=0,parallel_particles=true)
+            for seed in 1:2, dt in (0,1,3)
+                direct = biased_reference_sample(6,dt,seed;gamma_even=0.8,beta=1.0,
+                    warmup=3,final_periods,nparticles=13,ess_threshold=1.0)
+                saved = load(joinpath(path,"dt$(dt)_population$(seed).jld2"))
+                for key in (:samples,:weights,:resampled_layers,:record_free_energy,
+                            :logZ,:ess_history,:correlation)
+                    @test saved[string(key)] == getproperty(direct,key)
+                end
+                @test (6 in direct.resampled_layers) == (dt + final_periods > 0)
+            end
+        end
+    end
+end

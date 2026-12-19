@@ -110,3 +110,40 @@ end
     @test dot(result.weights, probabilities) ≈ real(tr(P * exact.rho)) atol=0.02
     @test result.logZ ≈ exact.logZ atol=0.05
 end
+
+@testset "Fibonacci projector blocks and resampled genealogy" begin
+    L = 8
+    model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+    basis = anyon_basis(model)
+    rng = MersenneTwister(921)
+    state = normalize(randn(rng,ComplexF64,length(basis),3))
+    for (site,gate) in enumerate(_biased_projectors(basis,L))
+        P = FibonacciChain.measure_matrix(model,Inf,site,true)
+        pv,pt = _biased_channel_weights(state,gate)
+        @test pv ≈ sum(abs2,P*state) atol=1e-13
+        @test pt ≈ sum(abs2,state-P*state) atol=1e-13
+        for gamma in (0.0,0.8,1.0)
+            a,b = _biased_amplitudes(gamma)
+            @test _biased_apply!(copy(state),gate,a,b,1.0) ≈ b*state + (a-b)*(P*state) atol=1e-13
+        end
+    end
+    # Rebuild every survivor's state and cost from its own complete record.
+    x = simulate_biased_smc(L,4;gamma_even=0.8,beta=1.2,nparticles=12,seed=4,
+        ess_threshold=1.0,initial_state=state,terminal_half_strength=true)
+    @test length(x.resampled_layers) >= 2
+    for particle in eachindex(x.states)
+        psi = copy(state)
+        cost = 0.0
+        for layer in 1:8, (j,site) in enumerate((isodd(layer) ? 1 : 2):2:L)
+            gamma = layer == 8 ? tanh(atanh(0.8)/2) : 0.8
+            a,b = _biased_amplitudes(gamma)
+            v,tau = x.samples[layer,j,particle] ? (b,a) : (a,b)
+            P = FibonacciChain.measure_matrix(model,Inf,site,true)
+            psi = tau*psi + (v-tau)*(P*psi)
+            cost -= 2log(norm(psi))
+            normalize!(psi)
+        end
+        @test psi ≈ x.states[particle] atol=1e-11
+        @test cost ≈ x.record_free_energy[particle] atol=1e-11
+    end
+end

@@ -83,6 +83,54 @@ function _biased_fields(gamma_odd, gamma_even, beta, h)
     return fields
 end
 
+isdefined(@__MODULE__, :_FibPathBlocks) || include("../fibonacci_path_blocks.jl")
+_biased_projectors(basis, L) = [_fib_path_blocks(basis,L,site) for site in 1:L]
+
+# The orthogonal F move resolves the squared norms of both projectors.
+# Compute each directly, even in the projective limit, without subtracting
+# an almost-unit probability from one.
+function _biased_channel_weights(state, gate)
+    c = sqrt(2 / (1 + sqrt(5.0)))
+    s = 2 / (1 + sqrt(5.0))
+    pv = pt = 0.0
+    @inbounds for r in axes(state,2)
+        @simd for k in eachindex(gate.zero)
+            x, y = state[gate.zero[k],r], state[gate.one[k],r]
+            pv += abs2(c*x + s*y)
+            pt += abs2(s*x - c*y)
+        end
+        @simd for k in eachindex(gate.vacuum)
+            pv += abs2(state[gate.vacuum[k],r])
+        end
+        @simd for k in eachindex(gate.tau)
+            pt += abs2(state[gate.tau[k],r])
+        end
+    end
+    return pv, pt
+end
+
+function _biased_apply!(state, gate, vacuum, tau, scale)
+    s = 2 / (1 + sqrt(5.0))
+    a = (vacuum*s + tau*s^2)*scale
+    b = ((vacuum-tau)*s*sqrt(s))*scale
+    d = (vacuum*s^2 + tau*s)*scale
+    @inbounds for r in axes(state,2)
+        @simd for k in eachindex(gate.zero)
+            i, j = gate.zero[k], gate.one[k]
+            x, y = state[i,r], state[j,r]
+            state[i,r] = a*x + b*y
+            state[j,r] = b*x + d*y
+        end
+        @simd for k in eachindex(gate.vacuum)
+            state[gate.vacuum[k],r] *= vacuum*scale
+        end
+        @simd for k in eachindex(gate.tau)
+            state[gate.tau[k],r] *= tau*scale
+        end
+    end
+    return state
+end
+
 """
     simulate_biased_born(L, t; gamma_even, gamma_odd=gamma_even, seed=1,
                          initial_state=nothing)
@@ -98,7 +146,9 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
     bias_field(1, gamma_even)
     bias_field(1, gamma_odd)
     model = AnyonModel(FibonacciAnyon(), L; pbc=true)
-    state = _biased_initial_state(anyon_basis(model), initial_state)
+    basis = anyon_basis(model)
+    state = _biased_initial_state(basis, initial_state)
+    gates = _biased_projectors(basis,L)
     rng = MersenneTwister(seed)
     samples = falses(2t, L÷2)
     logp = zeros(t+1)
@@ -106,14 +156,15 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
         logp[step+1] = logp[step]
         for (layer, gamma) in enumerate((gamma_odd, gamma_even))
             for (column, site) in enumerate(layer:2:L)
-                plus = _biased_kraus(model, state, site, gamma, true)
-                pp = sum(abs2, plus)
+                a, b = _biased_amplitudes(gamma)
+                pv, pt = _biased_channel_weights(state, gates[site])
+                pp = a^2*pv + b^2*pt
                 0 <= pp <= 1+1e-12 || error("invalid Born probability")
                 chosen_plus = rand(rng) < clamp(pp, 0, 1)
-                branch = chosen_plus ? plus : _biased_kraus(model, state, site, gamma, false)
-                probability = sum(abs2, branch)
+                probability = chosen_plus ? pp : b^2*pv + a^2*pt
                 probability > 0 || error("sampled zero-probability branch")
-                state = branch / sqrt(probability)
+                vacuum, tau = chosen_plus ? (a,b) : (b,a)
+                _biased_apply!(state, gates[site], vacuum, tau, inv(sqrt(probability)))
                 samples[2(step-1)+layer, column] = !chosen_plus
                 logp[step+1] += log(probability)
             end
@@ -125,17 +176,14 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
         time_unit="complete_odd_then_even_period")
 end
 
-function _biased_smc_step!(rng, state, projected, plus, minus, amplitudes, field;
-    log_probability=nothing)
+function _biased_smc_step!(rng, state, gate, amplitudes, field)
     a, b = amplitudes
-    _biased_kraus!(plus, state, projected, a, b)
-    _biased_kraus!(minus, state, projected, b, a)
-    norm_plus, norm_minus = norm(plus), norm(minus)
-    choose_plus, logC = _biased_smc_choice(rng, norm_plus, norm_minus, field)
-    branch, branch_norm = choose_plus ? (plus, norm_plus) : (minus, norm_minus)
-    isnothing(log_probability) || (log_probability[] = 2log(branch_norm))
-    state .= branch ./ branch_norm
-    return (choose_plus ? 1 : -1), logC
+    pv, pt = _biased_channel_weights(state, gate)
+    np, nm = sqrt(a^2*pv + b^2*pt), sqrt(b^2*pv + a^2*pt)
+    plus, logC = _biased_smc_choice(rng, np, nm, field)
+    vacuum, tau, n = plus ? (a,b,np) : (b,a,nm)
+    _biased_apply!(state, gate, vacuum, tau, inv(n))
+    return (plus ? 1 : -1), logC, -2log(n)
 end
 
 function _biased_smc_choice(rng, norm_plus, norm_minus, field)
@@ -179,59 +227,62 @@ end
 # Uniform weights can round to ESS=N-eps; do not consume an extra resampling draw.
 _biased_should_resample(ess,n,threshold) = ess < threshold*n - 100eps(Float64)*n
 
-# Specialize the inner loop on the actual state and workspace types. A
-# reference insertion can change the state shape between periods.
-function _biased_serial_layer!(states, projector_maps, sites, layer_amplitudes,
-    layer_field, rng, counts, record_free_energy, logweights, parity,
-    samples, layer, projected, plus, minus)
-    log_probability = Ref(0.0)
-    for (column, site) in enumerate(sites), particle in eachindex(states)
-        state = states[particle]
-        gate = projector_maps[site]
-        @inbounds for r in axes(state,2), i in eachindex(gate.targets)
-            projected[i,r] = gate.diagonal[i]*state[i,r] +
-                gate.offdiagonal[i]*state[gate.targets[i],r]
+function _biased_layer!(states, gates, sites, amplitudes, field, rng, counts, costs,
+    logweights, parity, samples, layer, workspace)
+    if isnothing(workspace)
+        for (column,site) in enumerate(sites), particle in eachindex(states)
+            outcome, logC, cost = _biased_smc_step!(rng, states[particle], gates[site], amplitudes, field)
+            costs[particle] += cost
+            counts[parity,particle] += outcome
+            samples[layer,column,particle] = outcome == -1
+            logweights[particle] += logC
         end
-        outcome, logC = _biased_smc_step!(rng, state, projected, plus, minus,
-            layer_amplitudes, layer_field; log_probability)
-        record_free_energy[particle] -= log_probability[]
-        counts[parity, particle] += outcome
-        samples[layer, column, particle] = outcome == -1
-        logweights[particle] += logC
+        return
     end
-    return nothing
+    # Preserve serial site-then-particle draws. Write packed bits only after
+    # joining the workers, since adjacent particles can share BitArray words.
+    draws, bits = workspace
+    for column in axes(draws,2), particle in axes(draws,1)
+        draws[particle,column] = rand(rng)
+    end
+    Threads.@threads :static for particle in eachindex(states)
+        for (column,site) in enumerate(sites)
+            outcome, logC, cost = _biased_smc_step!(draws[particle,column], states[particle],
+                gates[site], amplitudes, field)
+            costs[particle] += cost
+            counts[parity,particle] += outcome
+            bits[column,particle] = outcome == -1
+            logweights[particle] += logC
+        end
+    end
+    samples[layer,:,:] = bits
 end
 
-function _biased_parallel_layer!(states,maps,sites,amplitudes,field,rng,counts,costs,logweights,parity)
-    n=length(states)
-    # Same draw order as the serial site-then-particle loop.
-    draws=Matrix{Float64}(undef,n,length(sites))
-    for column in axes(draws,2),particle in axes(draws,1)
-        draws[particle,column]=rand(rng)
-    end
-    bits=Matrix{Bool}(undef,length(sites),n)
-    workers=Threads.nthreads()
-    Threads.@threads :static for worker in 1:workers
-        projected,plus,minus=(similar(first(states)) for _ in 1:3)
-        logp=Ref(0.0)
-        for particle in worker:workers:n
-            state=states[particle]
-            for (column,site) in enumerate(sites)
-                gate=maps[site]
-                @inbounds for r in axes(state,2),i in eachindex(gate.targets)
-                    projected[i,r]=gate.diagonal[i]*state[i,r]+gate.offdiagonal[i]*state[gate.targets[i],r]
-                end
-                outcome,logC=_biased_smc_step!(draws[particle,column],state,projected,plus,minus,
-                    amplitudes,field;log_probability=logp)
-                costs[particle]-=logp[]
-                logweights[particle]+=logC
-                counts[parity,particle]+=outcome
-                bits[column,particle]=outcome==-1
+# Systematic parents are sorted. Reuse one copy of each selected state and
+# give siblings independent storage before their next in-place update.
+function _biased_descendants(states, parents)
+    return [i > 1 && parents[i] == parents[i-1] ? copy(states[parents[i]]) :
+        states[parents[i]] for i in eachindex(parents)]
+end
+
+# Keep one physical record per layer. Walk back through resampling only once
+# at the end instead of copying the entire horizon at every resampling.
+function _biased_trace_records!(samples, layers, ancestry)
+    isempty(layers) && return samples
+    n = size(samples,3)
+    indices = collect(1:n)
+    row = Matrix{Bool}(undef,size(samples,2),n)
+    for k in reverse(eachindex(layers))
+        indices = ancestry[k][indices]
+        first_layer = k == 1 ? 1 : layers[k-1]+1
+        for layer in first_layer:layers[k]
+            @inbounds for p in 1:n, j in axes(row,1)
+                row[j,p] = samples[layer,j,indices[p]]
             end
+            samples[layer,:,:] = row
         end
     end
-    # Write packed bits serially to avoid races on shared BitArray words.
-    return bits
+    return samples
 end
 
 """
@@ -264,13 +315,29 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing,
     terminal_half_strength::Bool=false, state_transform=nothing, period_observer=nothing,
     parallel_particles::Bool=false)
+    return _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_threshold,
+        seed, initial_state, terminal_half_strength, state_transform, period_observer,
+        parallel_particles)
+end
+
+# A reusable prefix is an in-memory filtering population before R1. Its last
+# layer is an interior layer of every continuation, including the resampling
+# decision. Keep the log weights and RNG exactly as in the uninterrupted run.
+function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_threshold,
+    seed, initial_state, terminal_half_strength=false, state_transform=nothing,
+    period_observer=nothing, parallel_particles=false, prefix=nothing,
+    continuing=false, transform_times=nothing, geometry=nothing)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles > 0 || throw(ArgumentError("nparticles must be positive"))
     0 <= ess_threshold <= 1 || throw(ArgumentError("ess_threshold must be in [0,1]"))
     fields = _biased_fields(gamma_odd, gamma_even, beta, h)
     amplitudes = _biased_amplitudes.((gamma_odd, gamma_even))
-    model = AnyonModel(FibonacciAnyon(), L; pbc=true)
-    basis = anyon_basis(model)
+    if isnothing(geometry)
+        basis = anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc=true))
+        projector_maps = _biased_projectors(basis,L)
+    else
+        (; basis, projector_maps) = geometry
+    end
     state = if initial_state isa AbstractMatrix
         size(initial_state,1)==length(basis) && size(initial_state,2)>0 &&
             isfinite(norm(initial_state)) && norm(initial_state)>0 ||
@@ -279,54 +346,49 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     else
         _biased_initial_state(basis, initial_state)
     end
-    projected, plus, minus = similar(state), similar(state), similar(state)
-    # Cache the time-independent vacuum projector action for each site.
-    projector_maps = map(1:L) do site
-        targets = collect(eachindex(basis))
-        diagonal, offdiagonal = zeros(length(basis)), zeros(length(basis))
-        for i in eachindex(basis)
-            result = FibonacciChain.measure_basismap(model, Inf, basis[i], site, true)
-            diagonal[i] = result.w1
-            if !iszero(result.w2)
-                target = searchsortedfirst(basis, result.s2)
-                targets[target], offdiagonal[target] = i, result.w2
-            end
-        end
-        (; targets, diagonal, offdiagonal)
-    end
-    states = [copy(state) for _ in 1:nparticles]
-    samples = falses(2t, L÷2, nparticles)
-    counts = zeros(Int, 2, nparticles)
-    record_free_energy = zeros(nparticles)
-    weights = fill(inv(nparticles), nparticles)
+    workspace = parallel_particles ? (Matrix{Float64}(undef,nparticles,L÷2),
+        Matrix{Bool}(undef,L÷2,nparticles)) : nothing
+    ancestry = Vector{Int}[]
     uniform_logweight = -log(nparticles)
-    logweights = fill(uniform_logweight, nparticles)
+    samples = falses(2t, L÷2, nparticles)
     ess_history = zeros(2t)
     resampled_layers = Int[]
-    logZ = 0.0
-    rng = MersenneTwister(seed)
-
-    if !isnothing(state_transform)
-        states = [state_transform(0, state) for state in states]
+    if isnothing(prefix)
+        start = 0
+        states = [copy(state) for _ in 1:nparticles]
+        counts = zeros(Int, 2, nparticles)
+        record_free_energy = zeros(nparticles)
+        weights = fill(inv(nparticles), nparticles)
+        logweights = fill(uniform_logweight, nparticles)
+        logZ = 0.0
+        rng = MersenneTwister(seed)
+    else
+        start = prefix.t
+        start < t || error("a shared filtering prefix requires a nonempty continuation")
+        states = copy.(prefix.states)
+        counts = copy(prefix.counts)
+        record_free_energy = copy(prefix.record_free_energy)
+        weights = copy(prefix.weights)
+        logweights = copy(prefix.logweights)
+        logZ = prefix.logZ
+        rng = copy(prefix.rng)
+        samples[1:2start,:,:] .= prefix.samples
+        ess_history[1:2start] .= prefix.ess_history
+    end
+    if !isnothing(state_transform) && (isnothing(transform_times) || start in transform_times)
+        states = [state_transform(start, state) for state in states]
         all(state -> size(state,1)==length(basis) && isapprox(norm(state),1;atol=1e-10),states) ||
             error("state_transform must preserve normalization and the physical basis")
-        projected, plus, minus = (similar(first(states)) for _ in 1:3)
     end
-    isnothing(period_observer) || period_observer(0, states, copy(weights))
-    for layer in 1:2t
+    isnothing(period_observer) || period_observer(start, states, copy(weights))
+    for layer in 2start+1:2t
         parity = isodd(layer) ? 1 : 2
         strength = parity == 1 ? gamma_odd : gamma_even
         half_terminal = terminal_half_strength && layer == 2t
         layer_amplitudes = half_terminal ? _biased_amplitudes(tanh(atanh(strength)/2)) : amplitudes[parity]
         layer_field = half_terminal ? fields[parity]/2 : fields[parity]
-        if parallel_particles
-            samples[layer,:,:]=_biased_parallel_layer!(states,projector_maps,parity:2:L,
-                layer_amplitudes,layer_field,rng,counts,record_free_energy,logweights,parity)
-        else
-            _biased_serial_layer!(states, projector_maps, parity:2:L, layer_amplitudes,
-                layer_field, rng, counts, record_free_energy, logweights, parity,
-                samples, layer, projected, plus, minus)
-        end
+        _biased_layer!(states, projector_maps, parity:2:L, layer_amplitudes, layer_field,
+            rng, counts, record_free_energy, logweights, parity, samples, layer, workspace)
 
         shift = maximum(logweights)
         @. weights = exp(logweights - shift)
@@ -336,10 +398,10 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         logZ += shift + log_total
         @. logweights = logweights - shift - log_total
         ess_history[layer] = inv(sum(abs2, weights))
-        if layer < 2t && _biased_should_resample(ess_history[layer],nparticles,ess_threshold)
+        if (continuing || layer < 2t) && _biased_should_resample(ess_history[layer],nparticles,ess_threshold)
             parents = _biased_systematic_parents(rng, weights)
-            states = [copy(states[parent]) for parent in parents]
-            samples = samples[:, :, parents]
+            states = _biased_descendants(states, parents)
+            push!(ancestry, parents)
             counts = counts[:, parents]
             record_free_energy = record_free_energy[parents]
             fill!(logweights, uniform_logweight)
@@ -348,14 +410,19 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         end
         if iseven(layer)
             time = layer÷2
-            if !isnothing(state_transform)
+            if !isnothing(state_transform) && (isnothing(transform_times) || time in transform_times)
                 states = [state_transform(time, state) for state in states]
                 all(state -> size(state,1)==length(basis) && isapprox(norm(state),1;atol=1e-10),states) ||
                     error("state_transform must preserve normalization and the physical basis")
-                projected, plus, minus = (similar(first(states)) for _ in 1:3)
             end
             isnothing(period_observer) || period_observer(time, states, copy(weights))
         end
+    end
+    _biased_trace_records!(samples, resampled_layers, ancestry)
+    isnothing(prefix) || prepend!(resampled_layers, prefix.resampled_layers)
+    if continuing
+        return (; t, states, counts, weights, record_free_energy, logweights, logZ, rng,
+            samples, ess_history, resampled_layers)
     end
     return (; states, samples, weights, record_free_energy, terminal_half_strength,beta,
         A_odd=counts[1, :], A_even=counts[2, :], logZ,

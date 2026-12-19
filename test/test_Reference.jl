@@ -1516,3 +1516,27 @@ end
         L, λ_even, λ_odd, 1; sector = :all,
     )
 end
+
+@testset "Shared temporal reference paths and Fibonacci bipartition ranks" begin
+    for (L, strengths) in ((8,(0.3,0.8)), (9,(0.1,0.0,0.65)))
+        cache = StaggeredGateCache(L)
+        times = [1,2,5]
+        _staggered_reference_series(L, strengths, times, 41; warmup=2, final_periods=3,
+            gate_cache=cache) do result
+            single = staggered_reference_sample(L, strengths, result.separation, 41;
+                warmup=2, final_periods=3)
+            @test single.samples == result.samples
+            @test single.state == result.state
+            @test single.sample_free_energy == result.sample_free_energy
+            @test single.correlation == result.correlation
+        end
+        model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+        basis = anyon_basis(model)
+        blocks = randn(MersenneTwister(32),length(basis),2)
+        weights = vec(sum(abs2,blocks;dims=1))
+        profile = _staggered_entropies!(zeros(L-1,2),basis,blocks,weights,L)
+        for r in 1:2
+            @test profile[:,r] ≈ anyon_eelis(model,normalize(blocks[:,r])) atol=1e-12
+        end
+    end
+end

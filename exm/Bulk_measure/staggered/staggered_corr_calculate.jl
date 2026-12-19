@@ -1,5 +1,5 @@
-include("staggered_ssb.jl")
-include("../../reference_correlations.jl")
+isdefined(@__MODULE__, :StaggeredGateCache) || include("staggered_ssb.jl")
+isdefined(@__MODULE__, :reference_correlation_summary) || include("../../reference_correlations.jl")
 
 function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_periods,
     separations, seeds, output; bootstrap_samples::Int = 1000,
@@ -11,7 +11,6 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
         allunique(separations) || error("Use sorted unique positive temporal separations")
     ispath(output) && error("Output already exists: $output; use a new directory")
     mkpath(output)
-    all_separations = [0; separations]
     spatial = zeros(length(seeds))
     temporal = zeros(length(seeds), length(separations))
     gate_cache = StaggeredGateCache(L)
@@ -19,17 +18,24 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
     Threads.@threads :dynamic for i in eachindex(seeds)
         seed = seeds[i]
         warmup_data = staggered_reference_warmup(L, λ_even, λ_odd, warmup, seed; gate_cache)
-        for (j, separation) in enumerate(all_separations)
-            result = staggered_reference_sample(L, λ_even, λ_odd, separation, seed;
-                warmup, final_periods, warmup_data, gate_cache)
-            j == 1 ? (spatial[i] = result.correlation) : (temporal[i, j-1] = result.correlation)
+        function save_sample(result)
+            separation = result.separation
+            if separation == 0
+                spatial[i] = result.correlation
+            else
+                temporal[i,searchsortedfirst(separations,separation)] = result.correlation
+            end
             saved = (; (key => value for (key, value) in pairs(result) if key != :state)...)
             path = joinpath(output, "dt$(separation)_seed$(seed).jld2")
             lock(save_lock) do
                 jldsave(path; saved...)
             end
-            result = nothing
-            saved = nothing
+            return nothing
+        end
+        # Spatial R1 is antipodal. Temporal R1 is always at L÷2+1.
+        for probes in ((0,), separations)
+            _staggered_reference_series(save_sample, L, (λ_odd,λ_even), probes, seed;
+                warmup, final_periods, warmup_data, gate_cache)
         end
         println("Completed seed $seed ($(i)/$(length(seeds)))")
     end

@@ -15,6 +15,12 @@ measurement record and all associated particle histories. Final observables
 must be averaged with final weights. SEMs require independent population runs;
 particles within a population share ancestry.
 
+The exact drivers group legal fusion paths into pairs $000,010$ and scalar
+channels. One orthogonal Fibonacci $F$ move gives the two channel weights,
+including all reference columns. Only the sampled Kraus branch is updated.
+The SMC driver reconstructs the surviving records by following parent indices
+backwards after the final layer. The record format is unchanged.
+
 ## Anisotropy
 
 `biased_corr_calculate.jl` implements spatial and temporal two-reference copy
@@ -37,6 +43,15 @@ This is a direct probe calculation, not an inference from the ordinary density m
 ```sh
 julia --project=. exm/Bulk_measure/biased/biased_corr_calculate.jl 4 0.6 0.1 1 2 1,2,3 1 4 64 0.9 tmp/biased_reference_scan
 ```
+
+Each seed shares its pre-insertion filtering population across the scan.
+The prefix includes resampling at the warmup boundary whenever another
+measurement follows. For a terminal spatial probe the last layer skips
+resampling, exactly as in a standalone run.
+
+To parallelize particles, start Julia with multiple threads and append
+`--parallel-particles` to the scan command, or pass `parallel_particles=true`
+to `run_biased_correlation_scan`. Draws follow the same order in both modes.
 
 ## Lyapunov spectrum
 
@@ -87,8 +102,38 @@ exact QR frames only at sizes where the full fusion basis remains practical.
 
 Gate probabilities are evaluated before truncating the chosen MPS branch.
 Check `max_discarded_weight`, `max_bond_dimension`, cutoff and bond-dimension
-convergence; initial charge projection also depends on cutoff/maxdim. The code
-uses the existing ITensorMPS backend.
+convergence. Initial charge projection also depends on cutoff/maxdim.
+
+Both `simulate_biased_smc_mps` and `simulate_staggered_ssb_mps` accept
+`backend=:array`. The default remains `backend=:itensor`. For example,
+
+```julia
+p = simulate_biased_smc_mps(16, 12; gamma_even=0.8, beta=0.5, nparticles=3,
+    ess_threshold=0.99, seed=31, reference_charge=true, maxdim=32, backend=:array)
+s = simulate_staggered_ssb_mps(16, 0.9, 0.6, 12; seed=9, maxdim=32, backend=:array)
+```
+
+The real array backend groups each Kraus gate by the two unchanged neighboring
+fusion labels and carries the distant label across the periodic cut. It keeps
+the full reference density matrix. A measurement can flip the central bit, so
+bit parity cannot label the Schmidt blocks. Biased SMC observers receive
+ITensorMPS snapshots. Returned states are also ITensorMPS objects.
+
+For the final occupation correlator both backends prepare the same approximate
+$|u\rangle=\Pi_\tau|\psi\rangle$ with twice the evolution bond cap. On the
+encoded space, $Y^2=P_{\mathrm{fib}}+Y$, where $P_{\mathrm{fib}}$ projects
+onto legal periodic fusion paths. Thus for $\varphi=(1+\sqrt{5})/2$ the
+array backend evaluates the Gram matrix directly,
+
+$$
+C_{ij}=\frac{1}{5}\langle u|n_i
+(P_{\mathrm{fib}}+\sqrt{5}\,Y+\varphi^{-2}I)n_j|u\rangle .
+$$
+
+This contraction includes any leakage outside the legal subspace and avoids
+compressing each $\Pi_1 n_j|u\rangle$ separately. At finite bond dimension
+the two estimators can therefore differ. Compare at increasing bond caps.
+For biased SMC, `final_observables=false` skips these final contractions.
 
 Save records and necessary physical observables on HPC, omitting `states` and
 QR `final_frame`. Transfer compact collected summaries to FiboMIPT, not individual

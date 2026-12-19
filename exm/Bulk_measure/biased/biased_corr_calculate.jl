@@ -18,21 +18,37 @@ function biased_reference_sample(L::Int,separation::Int,seed::Int;
     warmup::Int,final_periods::Int,nparticles::Int=1000,ess_threshold::Real=0.5,
     terminal_half_strength::Bool=false,parallel_particles::Bool=false)
     min(warmup,separation,final_periods)>=0 || throw(ArgumentError("negative time"))
+    geometry = _biased_probe_geometry(L)
+    return _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
+        warmup,final_periods,nparticles,ess_threshold,terminal_half_strength,parallel_particles)
+end
+
+function _biased_probe_geometry(L)
     iseven(L) && L>=4 || throw(ArgumentError("need even L>=4"))
-    model=AnyonModel(FibonacciAnyon(),L;pbc=true)
-    basis=anyon_basis(model)
-    initial=reshape(_biased_initial_state(basis,nothing),length(basis),1)
+    basis = anyon_basis(AnyonModel(FibonacciAnyon(),L;pbc=true))
+    initial = reshape(_biased_initial_state(basis,nothing),length(basis),1)
+    projector_maps = _biased_projectors(basis,L)
+    spatial = [Bool(path[L]) for path in basis]
+    temporal = [Bool(path[L÷2]) for path in basis]
+    return (; L,basis,initial,projector_maps,spatial,temporal)
+end
+
+function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
+    warmup,final_periods,nparticles,ess_threshold,terminal_half_strength=false,
+    parallel_particles=false,prefix=nothing)
+    (; L,initial) = geometry
     x1=separation==0 ? 1 : L÷2+1
     x2=L÷2+1
-    bits1 = [Bool(path[L-x1+1]) for path in basis]
-    bits2 = x1 == x2 ? bits1 : [Bool(path[L-x2+1]) for path in basis]
+    bits1 = separation==0 ? geometry.spatial : geometry.temporal
+    bits2 = geometry.temporal
     function insert(time,state)
         time==warmup && (state=_copy_reference_bit(state, bits1))
         time==warmup+separation && (state=_copy_reference_bit(state, bits2))
         return state
     end
     total=warmup+separation+final_periods
-    population=simulate_biased_smc(L,total;gamma_even,gamma_odd,beta,h,seed,
+    population=_biased_smc(L,total;gamma_even,gamma_odd,beta,h,seed,geometry,prefix,
+        transform_times=(warmup,warmup+separation),
         nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles)
     entropies=zeros(3,nparticles)
     for (i,state) in enumerate(population.states)
@@ -54,20 +70,30 @@ Records are stored as one bounded ensemble per population/probe on the compute h
 """
 function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
     separations,seeds,output;nparticles::Int=1000,ess_threshold::Real=0.5,
-    bootstrap_samples::Int=1000)
+    bootstrap_samples::Int=1000,parallel_particles::Bool=false)
     seeds=collect(seeds);separations=collect(separations)
     length(seeds)>=2 && allunique(seeds) || throw(ArgumentError("need independent population seeds"))
     !isempty(separations) && issorted(separations) && allunique(separations) &&
         all(>(0),separations) || throw(ArgumentError("need sorted unique positive separations"))
+    min(warmup,final_periods)>=0 || throw(ArgumentError("negative time"))
     ispath(output) && error("output already exists")
+    geometry = _biased_probe_geometry(L)
     mkpath(output)
     spatial=zeros(length(seeds));temporal=zeros(length(seeds),length(separations))
-    for (i,seed) in enumerate(seeds), (j,separation) in enumerate([0;separations])
-        result=biased_reference_sample(L,separation,seed;gamma_even=gamma,beta,
-            warmup,final_periods,nparticles,ess_threshold)
-        j==1 ? (spatial[i]=result.correlation) : (temporal[i,j-1]=result.correlation)
-        saved=(;(key=>value for (key,value) in pairs(result) if key!=:states)...)
-        jldsave(joinpath(output,"dt$(separation)_population$(seed).jld2"),true;saved...)
+    options = (;gamma_even=gamma,gamma_odd=gamma,beta,h=nothing,nparticles,
+        ess_threshold,parallel_particles)
+    for (i,seed) in enumerate(seeds)
+        prefix = warmup == 0 ? nothing : _biased_smc(L,warmup;options...,seed,
+            initial_state=geometry.initial,geometry,continuing=true)
+        for (j,separation) in enumerate([0;separations])
+            # With no remaining measurement the last warmup layer is terminal.
+            shared = separation + final_periods == 0 ? nothing : prefix
+            result = _biased_probe(geometry,separation,seed;options...,warmup,
+                final_periods,prefix=shared)
+            j==1 ? (spatial[i]=result.correlation) : (temporal[i,j-1]=result.correlation)
+            saved=(;(key=>value for (key,value) in pairs(result) if key!=:states)...)
+            jldsave(joinpath(output,"dt$(separation)_population$(seed).jld2"),true;saved...)
+        end
     end
     summary=reference_correlation_summary(L,separations,spatial,temporal;bootstrap_samples)
     jldsave(joinpath(output,"averaged.jld2");seeds,gamma,beta,nparticles,ess_threshold,
@@ -76,12 +102,14 @@ function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
 end
 
 if abspath(PROGRAM_FILE)==@__FILE__
-    length(ARGS)==11 || error("Usage: L gamma beta warmup final_periods dt_csv population_seed_start population_seed_end nparticles ess_threshold output")
+    parallel_particles = length(ARGS) == 12 && last(ARGS) == "--parallel-particles"
+    length(ARGS) == 11 || parallel_particles || error(
+        "Usage: L gamma beta warmup final_periods dt_csv population_seed_start population_seed_end nparticles ess_threshold output [--parallel-particles]")
     L=parse(Int,ARGS[1]);gamma,beta=parse.(Float64,ARGS[2:3])
     warmup,final_periods=parse.(Int,ARGS[4:5])
     separations=parse.(Int,split(ARGS[6],','))
     seeds=parse(Int,ARGS[7]):parse(Int,ARGS[8])
     summary=run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,separations,seeds,ARGS[11];
-        nparticles=parse(Int,ARGS[9]),ess_threshold=parse(Float64,ARGS[10]))
+        nparticles=parse(Int,ARGS[9]),ess_threshold=parse(Float64,ARGS[10]),parallel_particles)
     println("alpha=$(summary.alpha), independent-population SEM=$(summary.alpha_sem)")
 end
