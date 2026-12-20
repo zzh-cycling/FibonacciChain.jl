@@ -147,3 +147,36 @@ end
         @test cost ≈ x.record_free_energy[particle] atol=1e-11
     end
 end
+
+@testset "Local tilted density update agrees with dense complex Kraus products" begin
+    L = 6
+    model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+    d = length(anyon_basis(model))
+    X = randn(MersenneTwister(57),ComplexF64,d,4)
+    initial = X*X'
+    initial ./= real(tr(initial))
+    for (odd,even,h) in ((0.6,0.2,-0.45),(1.0,0.0,0.4),(0.0,0.9,30.0))
+        rho = copy(initial)
+        logZ = 0.0
+        result = exact_biased_density(L,2,initial;gamma_odd=odd,gamma_even=even,h)
+        @test initial == rho
+        for _ in 1:2, parity in 1:2, site in parity:2:L
+            a,b = _biased_amplitudes(parity==1 ? odd : even)
+            P = FibonacciChain.measure_matrix(model,Inf,site,true)
+            plus, minus = b*I+(a-b)*P, a*I+(b-a)*P
+            rho = exp(h)*(plus*rho*plus') + exp(-h)*(minus*rho*minus')
+            z = real(tr(rho))
+            logZ += log(z)
+            rho ./= z
+        end
+        @test result.rho ≈ rho atol=1e-12
+        @test result.logZ ≈ logZ atol=1e-12
+        @test ishermitian(result.rho)
+        part = exact_biased_density(L,1,initial;gamma_odd=odd,gamma_even=even,h)
+        rest = exact_biased_density(L,1,part.rho;gamma_odd=odd,gamma_even=even,h)
+        @test result.rho ≈ rest.rho atol=1e-12
+        @test result.logZ ≈ part.logZ + rest.logZ atol=1e-12
+        @test real(tr(result.rho)) ≈ 1 atol=1e-12
+        @test minimum(eigvals(Hermitian(result.rho))) >= -1e-12
+    end
+end

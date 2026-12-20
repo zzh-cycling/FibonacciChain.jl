@@ -507,6 +507,21 @@ function measure_basismap(
     return _apply_result(model, τ, state, i, sign)
 end
 
+# For fixed neighboring labels 00 the two central amplitudes mix.
+# Labels 11 and 01/10 select the scalar vacuum and tau channels.
+@inline function _fib_measurement_weights(τ, sign)
+    ϕ = (1 + √5) / 2
+    if τ >= 1e2
+        c, a = 0.5, (sign ? -0.5 : 0.5)
+    else
+        e = exp(τ)
+        den = 2 * √(exp(2τ) + 1)
+        c, a = (e + 1) / den, (sign ? 1 - e : e - 1) / den
+    end
+    return (zero=c+a*(1-2ϕ^(-1)), one=c+a*(2ϕ^(-1)-1),
+        flip=-2*a*ϕ^(-3/2), vacuum=c-a, tau=c+a)
+end
+
 function _apply_result(
     model::AnyonModel{FibonacciAnyon},
     τ::Float64,
@@ -514,114 +529,20 @@ function _apply_result(
     i::Int,
     sign::Bool,
 )::@NamedTuple{s1::T, s2::T, w1::Float64, w2::Float64} where {T}
-    measure_operator = model.measure_operator
-
     N = model.N
-    fl=bmask(T, N)
-    X(state, i) = flip(state, fl >> (i-1))
-    ϕ = (1+√5)/2
-
-    if measure_operator == :reset && τ >= 1e2
-        cstτ = 0.5
-        coef = sign ? -0.5 : 0.5
-        value = (state[N-i+1] == 0) ? cstτ + coef : cstτ - coef
-        return (s1 = state, s2 = state, w1 = value, w2 = 0.0)
-    else
-        if τ >= 1e2
-            # true is 1/vaccuum, false is 0/τ, Fibonacci anyon
-            cstτ = 0.5
-            coef = sign ? -0.5 : 0.5
-        else
-            cstτ = (exp(τ) + 1) / (2 * √(exp(2τ) + 1))
-            coef =
-                sign ? (1 - exp(τ)) / (2 * √(exp(2τ) + 1)) :
-                (exp(τ) - 1) / (2 * √(exp(2τ) + 1))
-        end
-
-        if 2 <= i <= N-1
-            mask=bmask(T, 1, 2, 3) << (N-i-1)
-            str100, str101, str010, str001, str000 = T(4) << (N-i-1),
-            T(5) << (N-i-1),
-            T(2) << (N-i-1),
-            T(1) << (N-i-1),
-            T(0) << (N-i-1)
-            if state & mask == str000
-                return (
-                    s1 = state,
-                    s2 = X(state, i),
-                    w1 = cstτ+coef*(1-2ϕ^(-1)),
-                    w2 = -2*coef*ϕ^(-3/2),
-                )
-            elseif state & mask == str010
-                return (
-                    s1 = state,
-                    s2 = X(state, i),
-                    w1 = cstτ+coef*(2ϕ^(-1)-1),
-                    w2 = -2*coef*ϕ^(-3/2),
-                )
-            elseif state & mask == str001
-                return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-            elseif state & mask == str100
-                return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-            elseif state & mask == str101
-                return (s1 = state, s2 = state, w1 = cstτ-coef, w2 = 0.0)
-            end
-        end
-
-        if model.pbc
-            if i == 1 #count from the left
-                mask=bmask(T, N, N-1, 1)
-                str100, str101, str010, str001, str000 =
-                    bmask(T, 1), bmask(T, N-1, 1), bmask(T, N), bmask(T, N-1), T(0)
-                if state & mask == str000
-                    return (
-                        s1 = state,
-                        s2 = X(state, i),
-                        w1 = cstτ+coef*(1-2ϕ^(-1)),
-                        w2 = -2*coef*ϕ^(-3/2),
-                    )
-                elseif state & mask == str010
-                    return (
-                        s1 = state,
-                        s2 = X(state, i),
-                        w1 = cstτ+coef*(2ϕ^(-1)-1),
-                        w2 = -2*coef*ϕ^(-3/2),
-                    )
-                elseif state & mask == str001
-                    return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-                elseif state & mask == str100
-                    return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-                elseif state & mask == str101
-                    return (s1 = state, s2 = state, w1 = cstτ-coef, w2 = 0.0)
-                end
-            elseif i == N #count from the left
-                mask=bmask(T, N, 2, 1)
-                str100, str101, str010, str001, str000 =
-                    bmask(T, 2), bmask(T, N, 2), bmask(T, 1), bmask(T, N), T(0)
-                if state & mask == str000
-                    return (
-                        s1 = state,
-                        s2 = X(state, i),
-                        w1 = cstτ+coef*(1-2ϕ^(-1)),
-                        w2 = -2*coef*ϕ^(-3/2),
-                    )
-                elseif state & mask == str010
-                    return (
-                        s1 = state,
-                        s2 = X(state, i),
-                        w1 = cstτ+coef*(2ϕ^(-1)-1),
-                        w2 = -2*coef*ϕ^(-3/2),
-                    )
-                elseif state & mask == str001
-                    return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-                elseif state & mask == str100
-                    return (s1 = state, s2 = state, w1 = cstτ+coef, w2 = 0.0)
-                elseif state & mask == str101
-                    return (s1 = state, s2 = state, w1 = cstτ-coef, w2 = 0.0)
-                end
-            end
-        end
+    center = state[N-i+1]
+    if model.measure_operator == :reset && τ >= 1e2
+        return (s1=state, s2=state, w1=Float64(iszero(center) != sign), w2=0.0)
     end
+    model.pbc || 1 < i < N || throw(ArgumentError("open Fibonacci gate needs two neighbors"))
+    left = state[N-mod1(i-1,N)+1]
+    right = state[N-mod1(i+1,N)+1]
+    w = _fib_measurement_weights(τ, sign)
+    if iszero(left | right)
+        return (s1=state, s2=flip(state, bmask(T,N-i+1)),
+            w1=iszero(center) ? w.zero : w.one, w2=w.flip)
+    end
+    return (s1=state, s2=state, w1=iszero(left & right) ? w.tau : w.vacuum, w2=0.0)
 end
 
 # Standalone Ising measurement logic (no model allocation needed)
@@ -880,7 +801,7 @@ function measuremap(
     sign::Bool,
 ) where {ET,AT<:AbstractAnyonBasis}
     basis = anyon_basis(model)
-    mapped_state = zeros(ET, length(basis))
+    mapped_state = _use_fib_map(model, idx, ET) ? similar(state) : zeros(ET, length(basis))
     return _measuremap_impl!(mapped_state, basis, model, τ, state, idx, sign)
 end
 
@@ -899,9 +820,52 @@ function measuremap!(
     sign::Bool,
     basis,
 ) where {ET,AT<:AbstractAnyonBasis}
-    fill!(mapped_state, zero(ET))
+    _use_fib_map(model, idx, ET) || fill!(mapped_state, zero(ET))
     return _measuremap_impl!(mapped_state, basis, model, τ, state, idx, sign)
 end
+
+# In the sorted Fibonacci basis, flipping the center of 000 skips all
+# legal suffixes with that center still zero. An occupied first bit fixes
+# the last bit on a ring, reducing the free suffix by one. At site 1 the
+# partners instead exhaust the contiguous final (first bit one) sector.
+function _fib_measuremap!(out, basis, model, τ, state, site, sign)
+    L = model.N
+    size(out) == size(state) && size(state,1) == length(basis) ||
+        throw(DimensionMismatch("Fibonacci measurement dimensions do not match the basis"))
+    k = L-site
+    offset = _open_path_count(k)
+    closed_offset = _open_path_count(k-1)
+    first = 1 << (L-1)
+    center = 1 << k
+    neighbors = (1 << (L-mod1(site-1,L))) | (1 << (L-mod1(site+1,L)))
+    w = _fib_measurement_weights(τ,sign)
+    for r in axes(state,2)
+        partner = offset
+        for i in eachindex(basis)
+            x = Int(basis[i])
+            iszero(x & center) || continue  # already written by its 000 partner
+            controls = x & neighbors
+            if iszero(controls)
+                if site == 1
+                    j = (partner += 1)
+                else
+                    j = i + (model.pbc && !iszero(x & first) ? closed_offset : offset)
+                end
+                a, b = state[i,r], state[j,r]
+                out[i,r] = w.zero*a + w.flip*b
+                out[j,r] = w.one*b + w.flip*a
+            else
+                out[i,r] = (controls == neighbors ? w.vacuum : w.tau)*state[i,r]
+            end
+        end
+    end
+    return out
+end
+
+_use_fib_map(model, site, T) = model isa AnyonModel{FibonacciAnyon} &&
+    model.N >= 3 && model.measure_operator != :reset &&
+    (model.pbc ? 1 <= site <= model.N : 1 < site < model.N) &&
+    T <: Union{Float64,ComplexF64}
 
 # Type-stable inner implementation using function barrier pattern.
 # The concrete type of `basis` is known here, making the loop type-stable.
@@ -917,6 +881,9 @@ function _measuremap_impl!(
     l = length(basis)
     @assert length(state) == l "state length is expected to be $l, but got $(length(state))"
 
+    if _use_fib_map(model, idx, ET)
+        return _fib_measuremap!(mapped_state, basis, model, τ, state, idx, sign)
+    end
     @inbounds for i = 1:l
         result = _apply_result(model, τ, basis[i], idx, sign)
         mapped_state[i] += result.w1 * state[i]
@@ -947,6 +914,9 @@ function _measuremap_frame_impl!(
     length(basis) == l ||
         throw(DimensionMismatch("basis length must be $l, got $(length(basis))"))
 
+    if _use_fib_map(model, idx, ET)
+        return _fib_measuremap!(mapped_states, basis, model, τ, states, idx, sign)
+    end
     fill!(mapped_states, zero(ET))
     @inbounds for i = 1:l
         result = _apply_result(model, τ, basis[i], idx, sign)
@@ -1547,6 +1517,54 @@ function boundary_evolution(
     end
 end
 
+# For a full Fibonacci trajectory keep the physical basis and two alternating
+# state buffers. A standalone layer still owns its output.
+function _layer_buffers(model, state, work)
+    if isnothing(work)
+        basis = anyon_basis(model)
+        return basis, copy(state), similar(state)
+    end
+    return work.basis, state, state === work.a ? work.b : work.a
+end
+
+# Precompute the placement of each legal ring path in the left/right open
+# path matrix. The leading block of the sorted basis contains all suffixes
+# with a zero prefix. The entries forbidden across the cuts stay zero.
+_fib_bulk_workspace(model, state) = nothing
+function _fib_bulk_workspace(model::AnyonModel{FibonacciAnyon}, state::Vector{T}) where {T}
+    L = model.N
+    L >= 4 && iseven(L) && model.pbc && T <: Union{Float64,ComplexF64} || return nothing
+    basis = anyon_basis(model)
+    length(state) == length(basis) || throw(DimensionMismatch("invalid Fibonacci state length"))
+    n = L ÷ 2
+    d = _open_path_count(n)
+    coeff = zeros(T,d,d)
+    return _fib_cut_layout(basis, n, coeff, state)
+end
+
+function _fib_cut_layout(basis, n, coeff, state)
+    mask = (1 << n)-1
+    d = size(coeff,1)
+    suffixes = view(basis,1:d)
+    last, row = -1, 0
+    positions = Vector{Int}(undef,length(basis))
+    for (i,path) in enumerate(basis)
+        prefix = Int(path) >> n
+        row += prefix != last
+        last = prefix
+        column = searchsortedfirst(suffixes, typeof(path)(Int(path) & mask))
+        positions[i] = row + (column-1)*d
+    end
+    return (;basis, positions, coeff, a=copy(state), b=similar(state))
+end
+
+function _bulk_entropy(model, state, work)
+    isnothing(work) && return ee(anyon_rdm(model, collect(1:div(model.N,2)), state))
+    C = work.coeff
+    C[work.positions] = state
+    return ee(Matrix(Hermitian(C*C')))
+end
+
 """
     _apply_measurement_layer(model::AnyonModel, τ::Float64, state::Vector{T}, 
                               layer_sample::BitVector; layer_idx::Int=1) where {T}
@@ -1570,6 +1588,7 @@ function _apply_measurement_layer(
     layer_sample::BitVector;
     layer_idx::Int64 = 1,
     normalized::Bool = true,
+    workspace = nothing,
 ) where {T,AT<:AbstractAnyonBasis}
     # Helper function to apply deterministic measurements to a layer, connect measure on each site together.
 
@@ -1589,59 +1608,19 @@ function _apply_measurement_layer(
         @assert pbc || 1 <= measurement_sites[1] || measurement_sites[end] <= N-2 "Index idx must be in [1, N-2] for open BC (OBF)"
     end
 
-    # Cache basis and pre-allocate buffer to avoid per-site allocations
-    basis = anyon_basis(measure_anyon_model)
-    l = length(basis)
-    buf = Vector{T}(undef, l)
-    current_state = copy(state)
-
-    if normalized
-        total_free_energy = zero(real(T))
-        for (idx, sign) in enumerate(layer_sample)
-            # Apply measurement into pre-allocated buffer
-            fill!(buf, zero(T))
-            _measuremap_impl!(
-                buf,
-                basis,
-                measure_anyon_model,
-                measurement_strength,
-                current_state,
-                measurement_sites[idx],
-                sign,
-            )
-            prob = sum(abs2, buf)
-            total_free_energy += -log(prob)
+    basis, current_state, buf = _layer_buffers(measure_anyon_model, state, workspace)
+    total_free_energy = zero(real(T))
+    for (idx,sign) in enumerate(layer_sample)
+        site = measurement_sites[idx]
+        measuremap!(buf, measure_anyon_model, measurement_strength, current_state, site, sign, basis)
+        if normalized
+            prob = sum(abs2,buf)
+            total_free_energy -= log(prob)
             buf .*= inv(sqrt(prob))
-            current_state, buf = buf, current_state  # swap buffers
         end
-
-        return Measurement_outcome_boundary(
-            current_state,
-            layer_sample,
-            Float32(total_free_energy),
-        )
-    else
-        for (idx, sign) in enumerate(layer_sample)
-            # Apply measurement into pre-allocated buffer (no normalization)
-            fill!(buf, zero(T))
-            _measuremap_impl!(
-                buf,
-                basis,
-                measure_anyon_model,
-                measurement_strength,
-                current_state,
-                measurement_sites[idx],
-                sign,
-            )
-            current_state, buf = buf, current_state  # swap buffers
-        end
-
-        return Measurement_outcome_boundary(
-            current_state,
-            layer_sample,
-            Float32(0.0),
-        )
+        current_state, buf = buf, current_state
     end
+    return Measurement_outcome_boundary(current_state, layer_sample, Float32(total_free_energy))
 end
 
 """
@@ -1669,6 +1648,7 @@ function _stochastic_measurement_layer(
     layer_idx::Int64 = 1,
     rng::MersenneTwister = MersenneTwister(),
     verbose::Bool = false,
+    workspace = nothing,
 ) where {T,AT<:AbstractAnyonBasis}
 
     measurement_sites, measure_anyon_model, measurement_strength =
@@ -1691,54 +1671,22 @@ function _stochastic_measurement_layer(
     sample = BitVector(undef, n)
     F_layer = 0.0
 
-    # Cache basis and pre-allocate buffers
-    basis = anyon_basis(measure_anyon_model)
-    l = length(basis)
-    buf0 = Vector{T}(undef, l)
-    buf1 = Vector{T}(undef, l)
-    current_state = copy(state)
-
+    basis, current_state, buf = _layer_buffers(measure_anyon_model, state, workspace)
     for (i, site) in enumerate(measurement_sites)
-        # Compute 0-branch
-        fill!(buf0, zero(T))
-        _measuremap_impl!(
-            buf0,
-            basis,
-            measure_anyon_model,
-            measurement_strength,
-            current_state,
-            site,
-            false,
-        )
-        p0 = sum(abs2, buf0)
-        p1 = 1 - p0
-
+        measuremap!(buf, measure_anyon_model, measurement_strength, current_state, site, false, basis)
+        p0 = sum(abs2, buf)
         randomNumber = rand(rng)
         verbose && @show randomNumber
-        if randomNumber < p0
-            sample[i] = false
-            buf0 .*= inv(sqrt(p0))
-            current_state, buf0 = buf0, current_state
-            F_layer += -log(p0)
-            verbose && @show -log(p0)
-        else
-            # Compute 1-branch only when needed
-            fill!(buf1, zero(T))
-            _measuremap_impl!(
-                buf1,
-                basis,
-                measure_anyon_model,
-                measurement_strength,
-                current_state,
-                site,
-                true,
-            )
-            sample[i] = true
-            buf1 .*= inv(sqrt(p1))
-            current_state, buf1 = buf1, current_state
-            F_layer += -log(p1)
-            verbose && @show -log(p1)
+        sample[i] = !(randomNumber < p0)
+        if sample[i]
+            # Only one candidate is needed at a time.
+            measuremap!(buf, measure_anyon_model, measurement_strength, current_state, site, true, basis)
         end
+        prob = sample[i] ? 1 - p0 : p0
+        buf .*= inv(sqrt(prob))
+        current_state, buf = buf, current_state
+        F_layer -= log(prob)
+        verbose && @show -log(prob)
     end
     return Measurement_outcome_boundary(current_state, sample, Float32(F_layer))
 end
@@ -1878,6 +1826,8 @@ function _born_measure(
     y_expectation_values =
         measure_config.track_y_expectation ? zeros(Float32, Δt) : Float32[]
 
+    workspace = Δt > 0 ? _fib_bulk_workspace(model, current_state) : nothing
+    isnothing(workspace) || (current_state = workspace.a)
     for period = 1:Δt
         # Apply all layers in this period
         for layer = 1:n_layers
@@ -1892,6 +1842,7 @@ function _born_measure(
                 layer_idx = global_layer_idx,
                 rng = rng,
                 verbose = verbose,
+                workspace,
             )
             current_state = outcome.state
 
@@ -1902,7 +1853,7 @@ function _born_measure(
         end
         # Compute half-chain EE on-the-fly
         entanglement_entropys[period] =
-            Float32(ee(anyon_rdm(model, collect(1:div(N, 2)), current_state)))
+            Float32(_bulk_entropy(model, current_state, workspace))
         if Y !== nothing
             y_expectation_values[period] = _normalized_y_expectation(Y, current_state)
         end
@@ -1971,6 +1922,8 @@ function _sample_measure(
     #  -------   -------   -------   -------   -------   -------   -------   ------
     #  γ₁   γ₂   γ₃   γ₄   γ₅   γ₆   γ₇   γ₈   γ₉  γ₁₀  γ₁₁  γ₁₂  γ₁₃  γ₁₄  γ₁₅  γ₁₆
 
+    workspace = Δt > 0 ? _fib_bulk_workspace(model, current_state) : nothing
+    isnothing(workspace) || (current_state = workspace.a)
     for period = 1:Δt
         # √M₁ᵒ M₁ᵉ √M₁ᵒ √M₁ᵒ M₁ᵉ √M₁ᵒ ⋯ √M₁ᵒ M₁ᵉ √M₁ᵒ→ M₁ᵉ M₁ᵒ M₁ᵉ M₁ᵒ ⋯ M₁ᵉ √M₁ᵒ. 
         # √X ZZ √X √X ZZ √X ⋯ √X ZZ √X→ √X ZZ X ZZ ⋯ X ZZ √X. To ensure each layer is hermitian, first layer doesn't matter.
@@ -1994,14 +1947,14 @@ function _sample_measure(
                 # Unnormalized sample evolution: apply a fixed sample without normalizing.
                 # This gives a linear map T(s) acting on the state vector.
                 # ---------------------------------------------------------------------------
-                normalized,
+                normalized, workspace,
             )
             current_state = outcome.state
             sample_free_energy[global_layer_idx] = outcome.free_energy
         end
         # Compute half-chain EE on-the-fly
         entanglement_entropys[period] =
-            Float32(ee(anyon_rdm(model, collect(1:div(N, 2)), current_state)))
+            Float32(_bulk_entropy(model, current_state, workspace))
         if Y !== nothing
             y_expectation_values[period] = _normalized_y_expectation(Y, current_state)
         end
@@ -2085,11 +2038,21 @@ function bayes_distort(
     return distorted_trajectories, distorted_probabilities
 end
 
+function _transfer_layers!(current, scratch, basis, model, τ, sample, layers)
+    for layer in layers
+        sites, gate_model, strength = _obtain_measurement_config(model, layer, τ)
+        columns = _get_sample_column_indices(model, layer)
+        current, scratch = _apply_measurement_frame_layer!(
+            scratch, current, basis, gate_model, strength, sites, view(sample,layer,columns))
+    end
+    return current, scratch
+end
+
 """
     transfer_matrix(model::AnyonModel, τ::Float64, sample::BitMatrix)
 
 Construct the transfer matrix for a fixed measurement trajectory.
-Applies `_apply_measurement_layer` with `normalized=false` to each basis vector.
+Apply one full period to all basis columns without normalization.
 
 # Arguments
 - `model::AnyonModel`: Anyon model containing system parameters
@@ -2106,24 +2069,8 @@ function transfer_matrix(
 ) where {AT<:AbstractAnyonBasis}
     basis = anyon_basis(model)
     l = length(basis)
-    TM = zeros(Float64, l, l)
-    n_layers = layers_per_period(model)
-    
-    for i = 1:l
-        st = zeros(Float64, l)
-        st[i] = 1.0
-        for layer_idx in 1:n_layers
-            col_indices = _get_sample_column_indices(model, layer_idx)
-            layer_sample = BitVector(sample[layer_idx, col_indices])
-            out = _apply_measurement_layer(
-                model, τ, st, layer_sample;
-                layer_idx = layer_idx, normalized = false,
-            )
-            st = out.state
-        end
-        TM[:, i] = st
-    end
-
+    TM = Matrix{Float64}(I,l,l)
+    TM, _ = _transfer_layers!(TM, similar(TM), basis, model, τ, sample, 1:layers_per_period(model))
     return TM
 end
 
@@ -2158,26 +2105,14 @@ function postselection_glide_spectrum(
     n_states >= 1 || throw(ArgumentError("n_states must be positive"))
 
     N = model.N
-    basis_dimension = length(anyon_basis(model))
+    basis = anyon_basis(model)
+    basis_dimension = length(basis)
     uniform_sample = fill(outcome, 2, _samples_per_layer(model))
-    first_layer_sample = BitVector(
-        uniform_sample[1, _get_sample_column_indices(model, 1)],
-    )
-    first_layer = zeros(Float64, basis_dimension, basis_dimension)
-    for column = 1:basis_dimension
-        state = zeros(Float64, basis_dimension)
-        state[column] = 1.0
-        first_layer[:, column] = _apply_measurement_layer(
-            model,
-            Float64(τ),
-            state,
-            first_layer_sample;
-            layer_idx = 1,
-            normalized = false,
-        ).state
-    end
-
-    period = transfer_matrix(model, Float64(τ), BitMatrix(uniform_sample))
+    identity_frame = Matrix{Float64}(I,basis_dimension,basis_dimension)
+    first_layer, scratch = _transfer_layers!(
+        identity_frame, similar(identity_frame), basis, model, Float64(τ), uniform_sample, 1:1)
+    period, _ = _transfer_layers!(
+        copy(first_layer), scratch, basis, model, Float64(τ), uniform_sample, 2:2)
     translation = translation_matrix(model)
     glide = translation * first_layer
     glide_eigen = eigen(glide)
@@ -2270,27 +2205,11 @@ function transfer_matrix_dynamics(
     spectrum_tlis = zeros(ComplexF64, k, t)
     TM_cum = Matrix{Float64}(I, l, l)
 
+    scratch = similar(TM_cum)
     for step in 1:t
-        sample_layer = sample[(step - 1) * n_layers + 1 : step * n_layers, :]
-
-        # Construct the local transfer matrix for this step
-        TM_step = zeros(Float64, l, l)
-        for i in 1:l
-            st = zeros(Float64, l)
-            st[i] = 1.0
-            # Note that in the time end, we didn't use the effective τ, to ensure total transfer matrix is hermitian, as in Born case it born out to be non-hermitian.
-            config = MeasureConfig(τ = τ, mode = :sample, t₂ = 1, enable_τ_eff = false)
-            TM_step[:, i] = _sample_measure(
-                model,
-                st,
-                sample_layer,
-                config,
-                false;
-            ).state
-        end
-
-        # Cumulative product: T_cum = T_step * T_cum
-        TM_cum = TM_step * TM_cum
+        # Left multiply by the next period, without constructing T_step.
+        layers = (step-1)*n_layers+1:step*n_layers
+        TM_cum, scratch = _transfer_layers!(TM_cum, scratch, basis, model, τ, sample, layers)
 
         # Exact diagonalization of the cumulative transfer matrix
         energy = eigvals(TM_cum)

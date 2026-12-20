@@ -1,23 +1,42 @@
-function Fibonacci_chain_OBC(::Type{T}) where {N,T<:BitStr{N}}
-    # Generate Fibonacci chain for Fibonacci model with open boundary condition
-    fib_chain=[[T(0), T(1)], [T(0), T(1), T(2)]]
-    for i = 3:N
-        push!(
-            fib_chain,
-            vcat(
-                [s << 1 for s in fib_chain[i-1]],
-                [(s << 2 | T(1)) for s in fib_chain[i-2]],
-            ),
-        )
+# Number of legal open paths of length n, F_{n+2}. A forced endpoint
+# may leave n = -1 when the two endpoint constraints coincide.
+function _open_path_count(n::Int)
+    a, b = 1, 1
+    for _ in 1:n
+        a, b = b, a+b
     end
-    # each push we add a bit"0" or bit"01" to the end of the bit_string, and finally return the last element of the fib_chain
-    return fib_chain[N]
+    return b
 end
 
-function Fibonacci_chain_PBC(::Type{T}) where {N,T<:BitStr{N}}
-    # Generate Fibonacci chain  for Fibonacci model with periodic boundary condition
-    return filter(c -> iszero((c >> (N-1)) & (c & 1)), Fibonacci_chain_OBC(T))
+function _sorted_fibonacci_paths(::Type{T}, periodic) where {N,T<:BitStr{N}}
+    # In integer order the open paths are 0·paths(n-1), then 10·paths(n-2).
+    # Both suffix lists are prefixes of the very array we are filling.
+    ring = periodic && N >= 2
+    n = ring ? N-1 : N
+    count = _open_path_count(n)
+    tail = ring ? _open_path_count(N-3) : 0
+    paths = Vector{T}(undef, count + tail)
+    paths[1] = T(0)
+    prev, len = 1, 1
+    for k in 1:n
+        bit = T(1) << (k-1)
+        for j in 1:prev
+            paths[len+j] = bit | paths[j]
+        end
+        prev, len = len, len+prev
+    end
+    # Closing the ring forces the final bit to zero if the first bit is one.
+    if ring
+        bit = T(1) << (N-1)
+        for j in 1:tail
+            paths[count+j] = bit | (paths[j] << 1)
+        end
+    end
+    return paths
 end
+
+Fibonacci_chain_OBC(::Type{T}) where {T<:BitStr} = _sorted_fibonacci_paths(T, false)
+Fibonacci_chain_PBC(::Type{T}) where {T<:BitStr} = _sorted_fibonacci_paths(T, true)
 
 abstract type AbstractAnyonBasis end
 
@@ -185,17 +204,7 @@ function anyon_basis(
     # Generate basis for Fibonacci model, return BitBasis form, which can be used as binary and decimal form. Here we both consider PBC and OBC
     @assert symmetry_block === nothing || symmetry_block in [0, 1, :tau, :trivial] "symmetry_block is expected to be nothing or 1 or 0 or :trivial or :nontrivial, but got $symmetry_block"
     @assert T <: BitStr{N} "Type T must be a BitStr type"
-    # If pbc is true, use Fibonacci_chain_PBC, otherwise use Fibonacci_chain_OBC
-    if pbc
-        if T == BitStr{1,Int}
-            basis=Fibonacci_chain_OBC(T)
-        else
-            basis=Fibonacci_chain_PBC(T)
-        end
-    else
-        basis=Fibonacci_chain_OBC(T)
-    end
-    sorted_basis=sort(basis)
+    sorted_basis = _sorted_fibonacci_paths(T, pbc)
 
     if symmetry_block !== nothing
         # Filter basis by topological charge

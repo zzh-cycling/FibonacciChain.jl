@@ -430,10 +430,59 @@ function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_thres
         h_odd=fields[1], h_even=fields[2])
 end
 
+# In the fusion basis both Kraus operators are diagonal. Rotate one
+# index at a time, using F = F' = inv(F) on the (000,010) pairs.
+function _biased_rotate_rows!(rho, gate)
+    s = 2 / (1 + sqrt(5.0))
+    c = sqrt(s)
+    @inbounds for j in axes(rho,2)
+        @simd for k in eachindex(gate.zero)
+            i, l = gate.zero[k], gate.one[k]
+            x, y = rho[i,j], rho[l,j]
+            rho[i,j] = c*x + s*y
+            rho[l,j] = s*x - c*y
+        end
+    end
+    return rho
+end
+
+function _biased_density_step!(rho, scratch, gate, factors)
+    vv, vt, tt = factors
+    _biased_rotate_rows!(rho, gate)
+    transpose!(scratch, rho)
+    _biased_rotate_rows!(scratch, gate)
+    # The zero row after the F move is vacuum, the one row is tau.
+    for (columns, v, t) in ((gate.zero,vv,vt), (gate.vacuum,vv,vt),
+                            (gate.one,vt,tt), (gate.tau,vt,tt))
+        @inbounds for j in columns
+            for i in gate.zero
+                scratch[i,j] *= v
+            end
+            for i in gate.vacuum
+                scratch[i,j] *= v
+            end
+            for i in gate.one
+                scratch[i,j] *= t
+            end
+            for i in gate.tau
+                scratch[i,j] *= t
+            end
+        end
+    end
+    _biased_rotate_rows!(scratch, gate)
+    transpose!(rho, scratch)
+    _biased_rotate_rows!(rho, gate)
+    z = real(tr(rho))
+    z > 0 && isfinite(z) || error("invalid tilted trace")
+    rho ./= z
+    return log(z)
+end
+
 """
     exact_biased_density(L, t, rho0; gamma_even, gamma_odd=gamma_even, beta=0, h=nothing)
 
-Small-system ED benchmark for linear first moments only. Finite h overrides
+Small-system ED benchmark for linear first moments only. The local update
+uses quadratic work and storage in the physical dimension. Finite h overrides
 beta at every event and permits gamma=1. The normalization is global ensemble
 normalization, not a locally normalized tilted trajectory proposal.
 """
@@ -442,27 +491,27 @@ function exact_biased_density(L::Int, t::Int, rho0::AbstractMatrix;
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     hs = _biased_fields(gamma_odd, gamma_even, beta, h)
     model = AnyonModel(FibonacciAnyon(), L; pbc=true)
-    d = length(anyon_basis(model))
+    basis = anyon_basis(model)
+    d = length(basis)
     size(rho0) == (d, d) && ishermitian(rho0) && isapprox(real(tr(rho0)), 1; atol=1e-10) ||
         throw(ArgumentError("need normalized Hermitian rho0 in fusion-path basis"))
     minimum(eigvals(Hermitian(rho0))) >= -1e-12 || throw(ArgumentError("rho0 must be positive"))
-    pairs = map(1:L) do site
-        gamma = isodd(site) ? gamma_odd : gamma_even
-        P = FibonacciChain.measure_matrix(model, Inf, site, true)
-        a, b = _biased_amplitudes(gamma)
-        (b*I+(a-b)*P, a*I+(b-a)*P)
+    t == 0 && return (; rho=copy(rho0), logZ=0.0)
+    gates = _biased_projectors(basis,L)
+    factors = map((gamma_odd,gamma_even),hs) do gamma,field
+        a,b = _biased_amplitudes(gamma)
+        plus = exp(field-abs(field))
+        minus = exp(-field-abs(field))
+        (plus*a^2 + minus*b^2, (plus+minus)*a*b, plus*b^2 + minus*a^2)
     end
-    rho = copy(rho0)
+    rho = Matrix{promote_type(eltype(rho0),Float64)}(rho0)
+    scratch = similar(rho)
     logZ = 0.0
     for _ in 1:t, layer in 1:2, site in layer:2:L
-        Mp, Mm = pairs[site]
-        field = hs[layer]
-        shift = abs(field)
-        next = exp(field-shift)*(Mp*rho*Mp') + exp(-field-shift)*(Mm*rho*Mm')
-        z = real(tr(next))
-        z > 0 && isfinite(z) || error("invalid tilted trace")
-        rho = next / z
-        logZ += shift+log(z)
+        logZ += abs(hs[layer]) + _biased_density_step!(rho, scratch, gates[site], factors[layer])
     end
+    # Remove roundoff between the two triangular halves so the returned
+    # matrix passes the same Hermiticity check when used as the next input.
+    LinearAlgebra.hermitianpart!(rho)
     return (; rho, logZ)
 end

@@ -478,3 +478,11 @@ end
     model = AnyonModel(FibonacciAnyon(), 8; pbc = false)
     @test_throws ArgumentError topological_sector_dimension(model, :tau)
 end
+
+@testset "Sorted Fibonacci paths match explicit bit constraints" begin
+    for L in 1:12, pbc in (false,true)
+        expected = [x for x in 0:(1<<L)-1 if iszero(x & (x>>1)) &&
+            (!pbc || L == 1 || iszero((x>>(L-1)) & x))]
+        @test Int.(anyon_basis(AnyonModel(FibonacciAnyon(), L; pbc))) == expected
+    end
+end

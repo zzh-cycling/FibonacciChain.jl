@@ -819,3 +819,67 @@ end
     model_obc = AnyonModel(FibonacciAnyon(), L; pbc = false)
     @test_throws ErrorException lyapunov_spectrum_topological_sector(model_obc, τ, sample_ref)
 end
+
+@testset "Fibonacci rank offsets for vectors and frames" begin
+    rng = MersenneTwister(323)
+    for L in (3,4,7,8), pbc in (true,false)
+        model = AnyonModel(FibonacciAnyon(),L;pbc)
+        basis = anyon_basis(model)
+        frame = randn(rng,ComplexF64,length(basis),3)
+        dest = similar(frame)
+        for site in (pbc ? (1:L) : (2:L-1)), τ in (0.0,0.7,Inf), sign in (true,false)
+            # Dense construction finds partners by binary search, independent of rank offsets.
+            M = FibonacciChain.measure_matrix(model,τ,site,sign)
+            v = frame[:,1]
+            @test measuremap(model,τ,v,site,sign) ≈ M*v atol=1e-13
+            @test FibonacciChain.measuremap!(fill!(similar(v),NaN),model,τ,v,site,sign,basis) ≈
+                M*v atol=1e-13
+            @test FibonacciChain._measuremap_frame_impl!(dest,basis,model,τ,frame,site,sign) ≈
+                M*frame atol=1e-13
+        end
+    end
+end
+
+@testset "ED Born, fixed replay, terminal strength and encoded entropy" begin
+    for L in (6,8), half in (false,true)
+        model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+        v = normalize(randn(MersenneTwister(42),ComplexF64,length(anyon_basis(model))))
+        initial = copy(v)
+        rng = MersenneTwister(47)
+        config = MeasureConfig(τ=0.7,t₂=3,mode=:Born,rng=rng,enable_τ_eff=half,track_y_expectation=true)
+        born = bulk_evolution(model,v,config)
+        @test v == initial
+        expected_rng = MersenneTwister(47)
+        psi = copy(initial)
+        linear = copy(initial)
+        for layer in 1:6
+            τ = half && layer == 6 ? 0.35 : 0.7
+            cost = 0.0
+            for (col,site) in enumerate((isodd(layer) ? 2 : 1):2:L)
+                first = FibonacciChain.measure_matrix(model,τ,site,false)*psi
+                bit = rand(expected_rng) >= sum(abs2,first)
+                @test born.samples[layer,col] == bit
+                gate = FibonacciChain.measure_matrix(model,τ,site,bit)
+                psi = gate*psi
+                linear = gate*linear
+                cost -= log(sum(abs2,psi))
+                normalize!(psi)
+            end
+            @test born.free_energys[layer] ≈ cost atol=1e-6
+            if iseven(layer)
+                @test born.entanglement_entropys[layer÷2] ≈
+                    ee(anyon_rdm(model,collect(1:L÷2),psi)) atol=1e-6
+            end
+        end
+        @test rand(rng) == rand(expected_rng)
+        @test born.state ≈ psi atol=1e-12
+        replay = MeasureConfig(τ=0.7,t₂=3,mode=:sample,enable_τ_eff=half,track_y_expectation=true)
+        fixed = bulk_evolution(model,v,replay,born.samples)
+        @test fixed.state ≈ born.state atol=1e-12
+        @test fixed.y_expectation_values ≈ born.y_expectation_values atol=1e-6
+        raw = bulk_evolution(model,v,replay,born.samples,false)
+        @test raw.state ≈ linear atol=1e-14
+        @test all(iszero,raw.free_energys)
+        @test v == initial
+    end
+end

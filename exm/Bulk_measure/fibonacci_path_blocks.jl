@@ -9,16 +9,33 @@ struct _FibPathBlocks
 end
 
 function _fib_path_blocks(basis, L, site)
-    gate = _FibPathBlocks(Int[], Int[], Int[], Int[])
+    # On the ring each paired pattern leaves L-3 open sites. The 101
+    # pattern also forces both outer bits to zero. Count before allocating.
+    pairs = FibonacciChain._open_path_count(L-3)
+    nv = FibonacciChain._open_path_count(L-5)
+    nt = length(basis) - 2pairs - nv
+    gate = _FibPathBlocks(Vector{Int}(undef,pairs), Vector{Int}(undef,pairs),
+        Vector{Int}(undef,nv), Vector{Int}(undef,nt))
+    center = 1 << (L-site)
+    neighbors = (1 << (L-mod1(site-1,L))) | (1 << (L-mod1(site+1,L)))
+    a = b = v = t = 0
     for (i,path) in enumerate(basis)
-        left = path[L-mod1(site-1,L)+1]
-        right = path[L-mod1(site+1,L)+1]
-        if iszero(left | right)
-            push!(iszero(path[L-site+1]) ? gate.zero : gate.one, i)
+        x = Int(path)
+        controls = x & neighbors
+        if !iszero(x & center)
+            b += 1
+            gate.one[b] = i
+        elseif iszero(controls)
+            a += 1
+            gate.zero[a] = i
+        elseif controls == neighbors
+            v += 1
+            gate.vacuum[v] = i
         else
-            push!(iszero(left & right) ? gate.tau : gate.vacuum, i)
+            t += 1
+            gate.tau[t] = i
         end
     end
-    @assert length(gate.zero) == length(gate.one)
-    gate
+    @assert a == b == pairs && v == nv && t == nt
+    return gate
 end
