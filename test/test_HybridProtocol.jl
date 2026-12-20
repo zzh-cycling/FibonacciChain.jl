@@ -165,3 +165,30 @@ end
         warmup = 1, separation = 1, final_periods = 1, hybrid, record = with_angles)
     @test replay.correlation ≈ with_angles.correlation atol = 1e-6
 end
+
+@testset "Anisotropy crossing and paired population bootstrap" begin
+    dt = [1,3,5]
+    @test reference_alpha_crossing(12,dt,0.5,[0.75,0.25,0.1]).crossing == 2.0
+    @test reference_alpha_crossing(12,dt,0.5,[0.75,0.5,0.1]).crossing == 3.0
+    for values in ([0.75,0.65,0.6], [0.75,0.25,0.75], [0.5,0.5,0.2])
+        @test isnan(reference_alpha_crossing(12,dt,0.5,values).alpha)
+    end
+    for n in (6,33)
+        rng = MersenneTwister(271)
+        spatial = 0.4 .+ 0.2 .* rand(rng,n)
+        temporal = rand(rng,n,3) .* 0.1 .+ [0.7 0.45 0.2]
+        result = reference_correlation_summary(12,dt,spatial,temporal;
+            bootstrap_seed=19,bootstrap_samples=100)
+        # Draw the same seed rows at all separations, including the spatial probe.
+        rng = MersenneTwister(19)
+        expected = map(1:100) do _
+            rows = rand(rng,1:n,n)
+            reference_alpha_crossing(12,dt,mean(spatial[rows]),
+                vec(mean(temporal[rows,:];dims=1))).alpha
+        end
+        @test result.bootstrap_alpha == expected
+        @test result.bootstrap_valid == 100
+        @test result.alpha_sem == std(expected)
+        @test result.alpha ≈ asinh(1.0)*12/(π*result.crossing) atol=1e-14
+    end
+end

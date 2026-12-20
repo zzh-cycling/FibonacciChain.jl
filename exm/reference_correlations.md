@@ -1,15 +1,26 @@
 # Reference-qubit correlations and anisotropy
 
-`Born_OBF/corr_calculate.jl`, `HybridEvolution/corr_calculate.jl`, and
-`Bulk_measure/staggered/staggered_corr_calculate.jl` use the shared ensemble and alpha
-implementation in `reference_correlations.jl`. They implement the reference-copy
-probe used by `Bulk_measure/corr_calculate.jl`, with model-specific layer schedules
-and fresh conditional Born sampling after probe insertion.
+All four drivers call `reference_correlation_summary` in `reference_correlations.jl`
+to extract the anisotropy from spatial and temporal mutual information (MI).
+The summary operates on the paired seed estimates and never evolves a state.
+
+| Driver | Trajectory calculation | One bootstrap row |
+|---|---|---|
+| `Born_OBF/corr_calculate.jl` | `reference_correlation_sample` | One OBF seed |
+| `HybridEvolution/corr_calculate.jl` | `reference_correlation_sample` | One hybrid seed |
+| `Bulk_measure/staggered/staggered_corr_calculate.jl` | `_staggered_reference_series` | One staggered seed |
+| `Bulk_measure/biased/biased_corr_calculate.jl` | `_biased_probe` with `_biased_smc` | One independently seeded SMC population |
+
+The generic sampler uses the frame measurement kernel in `src/Measurement.jl`
+and the copy and RDM routines in `src/ReferenceProbe.jl`. The two bulk drivers
+keep their own measurement schedules and share the copy and two-reference
+entropy kernels in `src/ReferenceProbe.jl`. Their cached bit masks select the
+probe sites without rebuilding a basis for each particle or separation.
 
 ## Protocol
 
 Start from the existing circuit initial state: the uniform `|+>` product state
-for OBF, or the all-zero coherent fusion path for Fibonacci hybrid and staggered
+for OBF, or the all-zero coherent fusion path for Fibonacci hybrid, biased and staggered
 circuits. Evolve `warmup` complete periods. For a spatial sample (`separation=0`), copy
 sites `1` and `L/2+1` into two references at that boundary. For a temporal sample,
 copy site `L/2+1` twice, separated by `separation` complete periods. Evolve another
@@ -25,6 +36,18 @@ the system site or enforce equal Schmidt weights. References subsequently remain
 passive. The Born probability is the sum over all reference branches, and the
 same sampled Kraus operator acts on every branch. Normalizing or sampling each
 branch independently would give a different circuit.
+
+For biased evolution the proposal tilts the joint Born probabilities and SMC
+tracks the importance weights through both insertions. At each separation $d$
+the row contributed by population $s$ is
+
+$$
+C_s(d)=\sum_a w_{s,a}(d) I_{s,a}(R_1:R_2;d).
+$$
+
+The weights are normalized within that population. The bootstrap resamples
+whole rows because particles can share ancestors and different separations
+share the evolution up to the second insertion.
 
 A period has **14 layers for OBF** and **2 layers for Fibonacci hybrid and
 two-layer staggered circuits**. Staggered periods measure odd sites at `lambda_odd`,

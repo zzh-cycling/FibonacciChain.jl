@@ -15,7 +15,7 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
     temporal = zeros(length(seeds), length(separations))
     gate_cache = StaggeredGateCache(L)
     plan = _staggered_reference_plan(L, (λ_odd,λ_even), gate_cache)
-    masks = _staggered_reference_masks(L, plan.basis)
+    masks = _reference_pair_masks(L, plan.basis)
     save_lock = ReentrantLock()
     Threads.@threads :dynamic for i in eachindex(seeds)
         seed = seeds[i]

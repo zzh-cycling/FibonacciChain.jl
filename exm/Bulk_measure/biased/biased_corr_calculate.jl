@@ -1,6 +1,6 @@
 isdefined(@__MODULE__, :simulate_biased_smc) || include("biased_monitored_dynamics.jl")
 isdefined(@__MODULE__, :reference_correlation_summary) || include("../../reference_correlations.jl")
-isdefined(@__MODULE__, :_reference_pair_entropies) || include("../reference_pair.jl")
+isdefined(@__MODULE__, :_reference_pair_masks) || include("../reference_pair.jl")
 
 """
     biased_reference_sample(L, separation, seed; gamma_even, gamma_odd=gamma_even,
@@ -28,9 +28,7 @@ function _biased_probe_geometry(L)
     basis = anyon_basis(AnyonModel(FibonacciAnyon(),L;pbc=true))
     initial = reshape(_biased_initial_state(basis,nothing),length(basis),1)
     projector_maps = _biased_projectors(basis,L)
-    spatial = [Bool(path[L]) for path in basis]
-    temporal = [Bool(path[L÷2]) for path in basis]
-    return (; L,basis,initial,projector_maps,spatial,temporal)
+    return (; L,basis,initial,projector_maps,_reference_pair_masks(L,basis)...)
 end
 
 function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,

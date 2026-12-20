@@ -30,7 +30,15 @@ function reference_correlation_sample(model, initial_state; τ::Real, seed::Int,
     1 <= x1 <= model.N && 1 <= x2 <= model.N || throw(ArgumentError("Invalid sites"))
     hybrid === nothing || model.basis isa FibonacciAnyon ||
         throw(ArgumentError("Hybrid unitaries require Fibonacci anyons"))
-    dim = length(anyon_basis(model))
+    return _reference_correlation_sample(anyon_basis(model), model, initial_state,
+        τ, seed, warmup, separation, final_periods, x1, x2, hybrid, record)
+end
+
+# Specialize the event loop on the physical BitStr width. Both inserted
+# references add columns, so every layer can use this same basis.
+function _reference_correlation_sample(basis, model, initial_state, τ, seed,
+    warmup, separation, final_periods, x1, x2, hybrid, record)
+    dim = length(basis)
     length(initial_state) == dim || throw(DimensionMismatch("Expected a system-only state"))
     norm(initial_state) > 0 || throw(ArgumentError("Initial state must be nonzero"))
     current = reshape(normalize(ComplexF64.(initial_state)), dim, 1)
@@ -51,39 +59,43 @@ function reference_correlation_sample(model, initial_state; τ::Real, seed::Int,
         hybrid === nothing || size(record.unitary_angles) == dims ||
             throw(DimensionMismatch("Record dimensions must be $dims"))
     end
-    # Cache one period of local maps; OBF has 14 layers, Fibonacci has 2.
-    layers = [FibonacciChain._obtain_measurement_config(model, layer, Float64(τ))
-              for layer in 1:n_layers]
+    # The operators change by layer but the physical basis stays fixed.
+    layers = map(1:n_layers) do layer
+        sites, gate, strength = FibonacciChain._obtain_measurement_config(model, layer, Float64(τ))
+        cols = FibonacciChain._get_sample_column_indices(model, layer)
+        (sites, gate, strength, cols)
+    end
     for time in 0:total
         if time == warmup
-            current = reshape(add_reference_qubits(model, vec(current), x1), dim, :)
+            current = FibonacciChain._copy_reference_site(basis, current, model.N-x1)
             buffer = similar(current)
         end
         if time == warmup + separation
-            current = reshape(add_reference_qubits(model, vec(current), x2), dim, :)
+            current = FibonacciChain._copy_reference_site(basis, current, model.N-x2)
             buffer = similar(current)
         end
         time == total && break
         for layer in 1:n_layers
             row = time * n_layers + layer
-            sites, measure_model, strength = layers[layer]
-            basis = anyon_basis(measure_model)
-            cols = FibonacciChain._get_sample_column_indices(model, layer)
+            sites, measure_model, strength, cols = layers[layer]
             for (site, col) in zip(sites, cols)
                 active[row, col] = true
                 measured = record !== nothing ? record.measurement_mask[row, col] :
                     hybrid === nothing ? true : FibonacciChain._draw_hybrid_gate(rng, hybrid.p)
                 masks[row, col] = measured
                 if measured
+                    # Replay needs only the recorded branch. Born draws once
+                    # from the joint norm and reuses it for the false outcome.
+                    sign = record === nothing ? false : record.outcomes[row, col]
                     FibonacciChain._measuremap_frame_impl!(
-                        buffer, basis, measure_model, strength, current, site, false)
-                    p0 = clamp(sum(abs2, buffer), 0.0, 1.0)
-                    sign = record === nothing ? rand(rng) >= p0 : record.outcomes[row, col]
-                    if sign
+                        buffer, basis, measure_model, strength, current, site, sign)
+                    probability = sum(abs2, buffer)
+                    if record === nothing && rand(rng) >= clamp(probability, 0.0, 1.0)
+                        sign = true
                         FibonacciChain._measuremap_frame_impl!(
                             buffer, basis, measure_model, strength, current, site, true)
+                        probability = sum(abs2, buffer)
                     end
-                    probability = sum(abs2, buffer)
                     probability > 0 || error("Zero-probability outcome at layer $row, site $site")
                     outcomes[row, col] = sign
                     free_energys[row] -= log(probability)
@@ -119,16 +131,20 @@ end
 """Bracketed linear interpolation of C_temporal(t*) = C_spatial. No extrapolation."""
 function reference_alpha_crossing(L, separations, spatial, temporal)
     spatial > 0 && all(isfinite, temporal) || return (; alpha = NaN, crossing = NaN)
-    roots = Float64[]
+    crossing = NaN
     for i in eachindex(separations)
-        temporal[i] == spatial && push!(roots, Float64(separations[i]))
-        if i < length(separations) && (temporal[i] - spatial) * (temporal[i+1] - spatial) < 0
-            push!(roots, separations[i] + (separations[i+1] - separations[i]) *
-                (spatial - temporal[i]) / (temporal[i+1] - temporal[i]))
+        root = if temporal[i] == spatial
+            separations[i]
+        elseif i < length(separations) && (temporal[i] - spatial) * (temporal[i+1] - spatial) < 0
+            separations[i] + (separations[i+1] - separations[i]) *
+                (spatial - temporal[i]) / (temporal[i+1] - temporal[i])
+        else
+            continue
         end
+        isnan(crossing) || return (; alpha = NaN, crossing = NaN)
+        crossing = Float64(root)
     end
-    length(roots) == 1 && only(roots) > 0 || return (; alpha = NaN, crossing = NaN)
-    crossing = only(roots)
+    crossing > 0 || return (; alpha = NaN, crossing = NaN)
     return (; alpha = asinh(1.0) * L / (π * crossing), crossing)
 end
 
@@ -157,10 +173,26 @@ function reference_correlation_summary(L, separations, spatial, temporal;
     estimate = reference_alpha_crossing(L, separations, spatial_mean, temporal_mean)
     rng = MersenneTwister(bootstrap_seed)
     bootstrap_alpha = fill(NaN, bootstrap_samples)
-    for b in eachindex(bootstrap_alpha)
-        rows = rand(rng, 1:n, n)
-        bootstrap_alpha[b] = reference_alpha_crossing(L, separations,
-            mean(spatial[rows]), vec(mean(temporal[rows, :]; dims = 1))).alpha
+    if bootstrap_samples > 0
+        # Resample whole seeds in draw order. Keep the original dimensional
+        # reduction and division so roundoff near a crossing is unchanged.
+        rows = Vector{Int}(undef,n)
+        spatial_draw = similar(spatial)
+        temporal_draw = similar(temporal)
+        means = similar(temporal_mean)
+        sums = reshape(means,1,:)
+        for b in eachindex(bootstrap_alpha)
+            rand!(rng, rows, 1:n)
+            @inbounds for i in eachindex(rows)
+                spatial_draw[i] = spatial[rows[i]]
+            end
+            @inbounds for j in axes(temporal,2), i in eachindex(rows)
+                temporal_draw[i,j] = temporal[rows[i],j]
+            end
+            sum!(sums, temporal_draw)
+            means ./= n
+            bootstrap_alpha[b] = reference_alpha_crossing(L, separations, mean(spatial_draw), means).alpha
+        end
     end
     valid = filter(isfinite, bootstrap_alpha)
     # Do not quote a selected-subset interval if many resamples lack a crossing.
@@ -196,7 +228,7 @@ function run_reference_correlation_scan(generator, L, separations, seeds, output
                 error("Alpha scan requires antipodal spatial and same-site temporal probes")
             j == 1 ? (spatial[i] = result.correlation) : (temporal[i, j-1] = result.correlation)
             # The state is reconstructible from metadata and record; avoid storing it.
-            saved = (; (key => value for (key, value) in pairs(result) if key != :state)...)
+            saved = Base.structdiff(result, (; state=nothing))
             jldsave(joinpath(output, "dt$(separation)_seed$(seed).jld2"); saved...)
         end
         println("Completed seed $seed ($(i)/$(length(seeds)))")

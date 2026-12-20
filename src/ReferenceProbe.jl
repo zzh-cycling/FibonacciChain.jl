@@ -335,22 +335,46 @@ function add_reference_qubits(
     _reference_columns(state, length(basis_F))
     verbose && @info "Using copy way to add reference qubit"
     k_new == 0 && return normalize(state)
-    return _copy_reference_site(basis_F, state, N-site_idx)
+    frame = reshape(state, length(basis_F), :)
+    return vec(_copy_reference_site(basis_F, frame, N-site_idx))
 end
 
-# Prepending a one shifts a coefficient by the entire old state length.
-function _copy_reference_site(basis, state, shift)
-    n = length(state)
-    new_state = zeros(eltype(state), 2n)
+# A site can be read from the physical basis once or supplied as a
+# precomputed mask for many trajectories on the same geometry.
+function _copy_reference_site(basis, frame::AbstractMatrix, shift)
+    d, n = size(frame)
+    length(basis) == d || throw(DimensionMismatch("invalid physical basis"))
     mask = 1 << shift
-    for offset in 0:length(basis):n-1
-        @inbounds for i in eachindex(basis)
-            j = offset+i
-            new_state[iszero(Int(basis[i]) & mask) ? j : j+n] = state[j]
+    result = similar(frame, d, 2n)
+    return _copy_reference_columns!(result, frame, i -> !iszero(Int(basis[i]) & mask))
+end
+
+# Columns label the existing reference bits. A copy insertion prepends
+# one bit, so each amplitude goes into the same column or the upper half.
+function _copy_reference_bit(state::AbstractMatrix, bits)
+    d, n = size(state)
+    return _copy_reference_bit!(similar(state, d, 2n), state, bits)
+end
+
+function _copy_reference_bit!(result, state::AbstractMatrix, bits)
+    d, n = size(state)
+    length(bits) == d || throw(DimensionMismatch("invalid reference bit mask"))
+    size(result) == (d,2n) || throw(DimensionMismatch("invalid reference buffer"))
+    return _copy_reference_columns!(result, state, i -> bits[i])
+end
+
+function _copy_reference_columns!(result, state, bit_at)
+    d, n = size(state)
+    for j in 1:n
+        @inbounds @simd for i in 1:d
+            x = state[i,j]
+            bit = bit_at(i)
+            result[i,j] = ifelse(bit, zero(x), x)
+            result[i,j+n] = ifelse(bit, x, zero(x))
         end
     end
-    new_state ./= norm(new_state)
-    return new_state
+    result ./= norm(vec(result))
+    return result
 end
 
 """
@@ -527,6 +551,20 @@ function _reference_prefix_rdm(frame, mask)
         end
     end
     return ρ
+end
+
+# Trace out the physical basis once for all three pair entropies.
+# The reference columns are 00, 01, 10, 11 with the newest bit first.
+function _reference_pair_entropies(state::AbstractMatrix)
+    size(state,2) == 4 || throw(DimensionMismatch("expected two references"))
+    ρ = Hermitian(conj!(state' * state))
+    ρ1 = Matrix{eltype(ρ)}(undef,2,2)
+    ρ2 = similar(ρ1)
+    for j in 1:2, i in 1:2
+        ρ1[i,j] = ρ[2i-1,2j-1] + ρ[2i,2j]
+        ρ2[i,j] = ρ[i,j] + ρ[i+2,j+2]
+    end
+    return ee(ρ1), ee(ρ2), ee(Matrix(ρ))
 end
 
 """

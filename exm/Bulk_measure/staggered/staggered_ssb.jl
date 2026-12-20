@@ -2,7 +2,7 @@ using FibonacciChain
 using JLD2
 using LinearAlgebra
 using Random
-isdefined(@__MODULE__, :_reference_pair_entropies) || include("../reference_pair.jl")
+isdefined(@__MODULE__, :_reference_pair_masks) || include("../reference_pair.jl")
 
 isdefined(@__MODULE__, :_FibPathBlocks) || include("../fibonacci_path_blocks.jl")
 
@@ -360,11 +360,6 @@ function _staggered_reference_steps!(current, buffer, times, layer_sites, data, 
     return current, buffer
 end
 
-function _staggered_reference_masks(L, basis=anyon_basis(AnyonModel(FibonacciAnyon(),Int(L); pbc=true)))
-    return (; spatial=[Bool(path[L]) for path in basis],
-        temporal=[Bool(path[L-L÷2]) for path in basis])
-end
-
 # Temporal probes have identical histories up to R2. The scan consumes
 # each result immediately and can reuse its private pair buffers. Other
 # callers retain independent states even if they keep every result.
@@ -397,7 +392,7 @@ function _staggered_reference_series(emit, L, λ_layers, separations, seed;
         warmup_data.warmup == warmup && warmup_data.seed == seed ||
         throw(ArgumentError("warmup_data parameters do not match the reference sample"))
 
-    isnothing(masks) && (masks = _staggered_reference_masks(L))
+    isnothing(masks) && (masks = _reference_pair_masks(L))
     x2 = L ÷ 2 + 1
     x1 = first(separations) == 0 ? 1 : x2
     bits2 = masks.temporal
