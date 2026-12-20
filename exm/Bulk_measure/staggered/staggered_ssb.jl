@@ -46,23 +46,7 @@ end
 
 function _apply_staggered_gate!(out, states, gate::_StaggeredGateMap)
     (; blocks, a, b, d, vacuum, tau) = gate
-    @inbounds for r in axes(states, 2)
-        @simd for k in eachindex(blocks.zero)
-            i, j = blocks.zero[k], blocks.one[k]
-            x, y = states[i,r], states[j,r]
-            out[i,r] = a*x + b*y
-            out[j,r] = d*y + b*x
-        end
-        @simd for k in eachindex(blocks.vacuum)
-            i = blocks.vacuum[k]
-            out[i,r] = vacuum*states[i,r]
-        end
-        @simd for k in eachindex(blocks.tau)
-            i = blocks.tau[k]
-            out[i,r] = tau*states[i,r]
-        end
-    end
-    return out
+    return _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau)
 end
 
 function _staggered_layer_gates(cache, basis, model, strengths, layer_sites)
@@ -303,8 +287,22 @@ function staggered_reference_warmup(
     samples = nothing,
     gate_cache::StaggeredGateCache = StaggeredGateCache(L),
 )
+    plan = _staggered_reference_plan(L, λ_layers, gate_cache)
+    return _staggered_reference_warmup(plan, warmup, seed, samples)
+end
+
+function _staggered_reference_plan(L, λ_layers, gate_cache)
     layer_sites = _staggered_layer_sites(L, λ_layers)
     gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
+    model = AnyonModel(FibonacciAnyon(), Int(L); pbc=true)
+    basis = anyon_basis(model)
+    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
+    gates = _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites)
+    return (; L, λ_layers, layer_sites, basis, strengths, gates)
+end
+
+function _staggered_reference_warmup(plan, warmup, seed, samples)
+    (; L, λ_layers, layer_sites, basis, strengths, gates) = plan
     min(warmup, seed) >= 0 || throw(ArgumentError("Times and seed must be nonnegative"))
     n_layers = length(layer_sites)
     record_size = (n_layers * warmup, L ÷ n_layers)
@@ -313,15 +311,11 @@ function staggered_reference_warmup(
             throw(DimensionMismatch("Record must contain at least $record_size"))
     end
 
-    model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
-    basis = anyon_basis(model)
     initial_state = zeros(length(basis))
     initial_state[1] = 1
     current = reshape(initial_state, length(basis), 1)
     buffer = similar(current)
     rng = MersenneTwister(seed)
-    strengths = map(λ -> isinf(λ) ? 1000.0 : Float64(λ), λ_layers)
-    gates = _staggered_layer_gates(gate_cache, basis, model, strengths, layer_sites)
     record = falses(record_size)
     sample_free_energy = zeros(n_layers * warmup)
     for time in 0:warmup-1, layer in eachindex(layer_sites)
@@ -356,26 +350,32 @@ function staggered_reference_sample(L::Integer, λ_layers::Tuple{Vararg{Real}},
     return _staggered_reference_series(identity, L, λ_layers, (separation,), seed; kwargs...)
 end
 
-function _staggered_reference_steps!(current, times, layer_sites, data, samples, costs, rng, fixed)
-    buffer = similar(current)
+function _staggered_reference_steps!(current, buffer, times, layer_sites, data, samples, costs, rng, fixed)
     for time in times, layer in eachindex(layer_sites)
         index = length(layer_sites) * time + layer
         current, buffer, costs[index] = _staggered_evolve_layer!(
             current, buffer, data.strengths[layer], layer_sites[layer],
             samples, index, rng, fixed, data.gates[layer])
     end
-    return current
+    return current, buffer
 end
 
-# Temporal probes at a given seed have identical histories up to R2.
-# Advance the one-reference state once. Each R2 insertion creates new
-# storage and uses a private RNG copy for its post-insertion circuit.
+function _staggered_reference_masks(L, basis=anyon_basis(AnyonModel(FibonacciAnyon(),Int(L); pbc=true)))
+    return (; spatial=[Bool(path[L]) for path in basis],
+        temporal=[Bool(path[L-L÷2]) for path in basis])
+end
+
+# Temporal probes have identical histories up to R2. The scan consumes
+# each result immediately and can reuse its private pair buffers. Other
+# callers retain independent states even if they keep every result.
 function _staggered_reference_series(emit, L, λ_layers, separations, seed;
     warmup::Int,
     final_periods::Int,
     record = nothing,
     warmup_data = nothing,
     gate_cache::StaggeredGateCache = StaggeredGateCache(L),
+    masks = nothing,
+    pair_buffers = nothing,
 )
     layer_sites = _staggered_layer_sites(L, λ_layers)
     gate_cache.L == L || throw(ArgumentError("gate cache was built for a different L"))
@@ -397,13 +397,13 @@ function _staggered_reference_series(emit, L, λ_layers, separations, seed;
         warmup_data.warmup == warmup && warmup_data.seed == seed ||
         throw(ArgumentError("warmup_data parameters do not match the reference sample"))
 
-    model = AnyonModel(FibonacciAnyon(), Int(L); pbc = true)
-    basis = anyon_basis(model)
+    isnothing(masks) && (masks = _staggered_reference_masks(L))
     x2 = L ÷ 2 + 1
     x1 = first(separations) == 0 ? 1 : x2
-    bits2 = [Bool(path[L-x2+1]) for path in basis]
-    bits1 = x1 == x2 ? bits2 : [Bool(path[L-x1+1]) for path in basis]
+    bits2 = masks.temporal
+    bits1 = x1 == x2 ? bits2 : masks.spatial
     current = _copy_reference_bit(reshape(warmup_data.state,:,1), bits1)
+    buffer = similar(current)
     rng = copy(warmup_data.rng)
     prefix = falses(n_layers*max_time, L÷n_layers)
     costs = zeros(n_layers*max_time)
@@ -413,7 +413,7 @@ function _staggered_reference_series(emit, L, λ_layers, separations, seed;
     result = nothing
     for separation in separations
         stop = warmup + separation
-        current = _staggered_reference_steps!(current, start:stop-1, layer_sites,
+        current, buffer = _staggered_reference_steps!(current, buffer, start:stop-1, layer_sites,
             warmup_data, prefix, costs, rng, fixed_samples)
         start = stop
         total = stop + final_periods
@@ -422,8 +422,10 @@ function _staggered_reference_series(emit, L, λ_layers, separations, seed;
         rows = 1:n_layers*stop
         @views samples[rows,:] .= prefix[rows,:]
         @views sample_free_energy[rows] .= costs[rows]
-        pair = _copy_reference_bit(current, bits2)
-        pair = _staggered_reference_steps!(pair, stop:total-1, layer_sites, warmup_data,
+        pair, scratch = isnothing(pair_buffers) ?
+            (similar(current,size(current,1),4), similar(current,size(current,1),4)) : pair_buffers
+        _copy_reference_bit!(pair, current, bits2)
+        pair, _ = _staggered_reference_steps!(pair, scratch, stop:total-1, layer_sites, warmup_data,
             samples, sample_free_energy, copy(rng), fixed_samples)
         s1, s2, s12 = _reference_pair_entropies(pair)
         result = emit((;

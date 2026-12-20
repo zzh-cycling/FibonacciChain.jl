@@ -22,15 +22,13 @@ function build_extended_basis(
     basis::Vector{ET},
     ::Type{T},
 ) where {k_total,ET,T<:BitStr{k_total,Int}}
-    ref_strings = [T(i) for i = 0:(2^k_total-1)]
-    extended_basis =
-        sort(mapreduce(suffix -> process_join([suffix], basis), vcat, ref_strings))
-
-    return extended_basis
+    # Column-major storage puts the entire physical basis under each
+    # successive prefix, already in integer order.
+    paths = issorted(basis) ? basis : sort(basis)
+    return vec([join(T(r), path) for path in paths, r in 0:(2^k_total-1)])
 end
 build_extended_basis(k_total::Int, basis::Vector{ET}) where {ET} =
     build_extended_basis(basis, BitStr{k_total,Int})
-# process_join([suffix], basis) will give [0000, 0001, 0010, 0011], but process_join(basis, [suffix]) will give [0000, 0001, 0010, 0100]
 
 function reference_measure_basismap(
     model::AnyonModel,
@@ -54,7 +52,19 @@ end
 
 num_digits(::Type{<:BitStr{N}}) where {N} = N
 
-# Type-stable inner implementation using function barrier pattern
+function _reference_dimension(model::AnyonModel{FibonacciAnyon})
+    n = model.N
+    return model.pbc && n >= 2 ? _open_path_count(n-1) + _open_path_count(n-3) : _open_path_count(n)
+end
+_reference_dimension(model::AnyonModel{SpinHalf}) = 1 << model.N
+_reference_dimension(model) = length(anyon_basis(model))
+
+function _reference_columns(state, dimension)
+    n, remainder = divrem(length(state), dimension)
+    iszero(remainder) && ispow2(n) || throw(DimensionMismatch("invalid reference state length"))
+    return n
+end
+
 function _reference_measuremap_impl!(
     mapped_state::Vector{ET},
     model::AnyonModel,
@@ -66,29 +76,21 @@ function _reference_measuremap_impl!(
     sign::Bool,
     extended_basis::Vector{newT},
 ) where {N,k_old,T<:BitStr{N},ET,newT<:BitStr,pretype<:BitStr{k_old,Int}}
-    mask = bmask(newT, 1:N...)
-
-    @inbounds for (i, ext_basis_i) in enumerate(extended_basis)
-        result = reference_measure_basismap(
-            model,
-            T,
-            newT,
-            τ,
-            ext_basis_i,
-            idx,
-            sign,
-            k_old = k_old,
-        )
-        prefix_i = pretype(takeenviron(ext_basis_i, mask) >> N)
-
-        mapped_state[i] += result.w1 * state[i]
-        if result.w2 != 0
-            target_state = join(prefix_i, result.s2)
-            j2 = searchsortedfirst(extended_basis, target_state)
-            mapped_state[j2] += result.w2 * state[i]
-        end
+    @assert N == model.N && num_digits(newT) == N + k_old "Incompatible reference basis"
+    length(mapped_state) == length(state) == length(extended_basis) ||
+        throw(DimensionMismatch("reference state and extended basis lengths must match"))
+    # build_extended_basis orders complete copies of the physical basis
+    # by reference prefix. The gate acts identically in every column.
+    d = _reference_dimension(model)
+    frame = reshape(state, d, 1 << k_old)
+    out = reshape(mapped_state, size(frame))
+    if _use_fib_map(model, idx, ET)
+        # The zero-prefix block already contains the physical path integers.
+        _fib_measuremap!(out, view(extended_basis,1:d), model, τ, frame, idx, sign)
+    else
+        basis = anyon_basis(model.basis, T; pbc=model.pbc)
+        _measuremap_frame_impl!(out, basis, model, τ, frame, idx, sign)
     end
-
     return mapped_state
 end
 
@@ -108,7 +110,6 @@ function reference_measuremap!(
     sign::Bool;
     extended_basis::Vector{newT},
 ) where {N,k_old,T<:BitStr{N},ET,newT<:BitStr,pretype<:BitStr{k_old,Int}}
-    fill!(mapped_state, zero(ET))
     return _reference_measuremap_impl!(
         mapped_state,
         model,
@@ -147,7 +148,7 @@ function reference_measuremap(
     @assert ET != Int "The state should be a Float or Complex list, not an integer list"
     @assert num_digits(newT) == N + k_old "The output basis should be with length $(N + k_old), but got $(num_digits(newT))"
 
-    mapped_state = zeros(ET, length(state))
+    mapped_state = similar(state)
     return _reference_measuremap_impl!(
         mapped_state,
         model,
@@ -293,7 +294,7 @@ Reference qubits are stored as the leftmost (highest) bits in the binary represe
 - `model::AnyonModel`: Anyon model containing system size N, boundary conditions, etc.
 - `state::Vector{ET}`: Quantum state vector (may already contain k_old reference qubits)
 - `site_idx::Int64`: Site index for reference qubit insertion (1 ≤ site_idx ≤ N)
-- `k_new::Int=1`: Number of new reference qubits to add (must be 0 or 1)
+- `k_new::Int=1`: Use 1 to prepend a reference bit or 0 to return a normalized copy.
 - `verbose::Bool=false`: Enable verbose output for debugging
 
 # Returns
@@ -330,52 +331,25 @@ function add_reference_qubits(
     N = model.N
     @assert 1 <= site_idx <= N "Site index must be in the range [1, $(N)]"
     1 >= k_new >= 0 || error("k_new must be in [0,1]")
-    # Because each qubit can only concat with one reference qubit, so k_new can only be 0 or 1. If need to add more reference qubits, use add_reference_qubits multiple times at different site.
     basis_F = anyon_basis(model)
-    len_F = length(basis_F)
-
-
-    # old reference qubit number, k_old
-    k_old = round(Int, log2(length(state) ÷ len_F))
-    length(state) == (2^k_old * len_F) || error(
-        "state length is not compatible with ($(k_old), $(N)), can not deduce k_old from state length",
-    )
-    @assert k_old >= 0 "k_old must be non-negative, but got $(k_old)"
-
-    # new reference prefix
-    k_total = k_old + k_new
-    new_dim = 2^k_total * len_F
-    extended_basis = build_extended_basis(k_total, basis_F)
-    extended_basis_old = build_extended_basis(k_old, basis_F)
-
-    # :copy mode - Create classical correlation via copy operation
+    _reference_columns(state, length(basis_F))
     verbose && @info "Using copy way to add reference qubit"
+    k_new == 0 && return normalize(state)
+    return _copy_reference_site(basis_F, state, N-site_idx)
+end
 
-    inds = findall(x -> x!=0.0, state)
-    new_state = zeros(ET, new_dim)
-
-    basis0_inds = findall(
-        x -> (x .& bmask(BitStr{N + k_old,Int}, N-site_idx+1)) == 0,
-        extended_basis_old[inds],
-    )
-    basis1_inds = findall(
-        x -> (x .& bmask(BitStr{N + k_old,Int}, N-site_idx+1)) == 1 << (N-site_idx),
-        extended_basis_old[inds],
-    )
-    basis00 = join.(Ref(BitStr{1,Int}(bit"0")), extended_basis_old[inds[basis0_inds]])
-    basis11 = join.(Ref(BitStr{1,Int}(bit"1")), extended_basis_old[inds[basis1_inds]])
-
-    inds00 = indexin(basis00, extended_basis)
-    inds11 = indexin(basis11, extended_basis)
-    existed00 = findall(!isnothing, inds00)
-    existed11 = findall(!isnothing, inds11)
-    inds00 = inds00[existed00]
-    inds11 = inds11[existed11]
-
-    new_state[inds00] = state[inds[basis0_inds[existed00]]]
-    new_state[inds11] = state[inds[basis1_inds[existed11]]]
+# Prepending a one shifts a coefficient by the entire old state length.
+function _copy_reference_site(basis, state, shift)
+    n = length(state)
+    new_state = zeros(eltype(state), 2n)
+    mask = 1 << shift
+    for offset in 0:length(basis):n-1
+        @inbounds for i in eachindex(basis)
+            j = offset+i
+            new_state[iszero(Int(basis[i]) & mask) ? j : j+n] = state[j]
+        end
+    end
     new_state ./= norm(new_state)
-
     return new_state
 end
 
@@ -505,8 +479,8 @@ Compute the reduced density matrix for a state with reference qubits.
 - `model::AnyonModel`: Anyon model containing system parameters
 - `subsystems::Vector{Int64}`: Indices of system sites to keep (not trace out)
 - `state::Vector{ET}`: Quantum state vector with reference qubits
-- `traceref::Bool=true`: If `true`, trace out reference qubits and keep system subsystems;
-                          if `false`, trace out system and keep reference qubits
+- `traceref::Bool=true`: If `true`, keep the selected reference qubits;
+                          if `false`, keep the selected physical sites
 
 # Returns
 - `Matrix{ET}`: The reduced density matrix
@@ -521,30 +495,38 @@ function reference_rdm(
     state::Vector{ET};
     traceref::Bool = true,
 ) where {ET}
-    # Usually subsystem indices count from the right of binary string.
-    # The function is to take common environment parts of the total basis, get the index of system parts in reduced basis, and then calculate the reduced density matrix.
-    # N is the particle number of system, while k_old is the number of reference qubit, which is deduced from the state length.
-    unsorted_basis = anyon_basis(model)
-    len_F = length(unsorted_basis)
-    k_old = round(Int, log2(length(state) ÷ len_F))
-
-    N = model.N
-    length(state) == (2^k_old * len_F) || error(
-        "state length is not compatible with ($(k_old), $(N)), can not deduce k_old from state length",
-    )
-    @assert 2^k_old*length(unsorted_basis) == length(state) "state length is expected to be $(2^k_old*length(unsorted_basis)), but got $(length(state))"
-
+    len_F = _reference_dimension(model)
+    k_old = trailing_zeros(_reference_columns(state, len_F))
     if traceref
-        # If traceref is true, we need to trace out the reference qubit. otherwise, we trace out system.
-        ref_model = AnyonModel(SpinHalf(), k_old; model_type = :Ising, pbc = false)
-        return disjoint_rdm(ref_model, model, subsystems, Int[], state;)
-    else
-        ref_model = AnyonModel(SpinHalf(), k_old; model_type = :Ising, pbc = false)
-        totalsubBpbc = (length(subsystems) == model.N) ? true : false
-        return disjoint_rdm(ref_model, model, Int[], subsystems, state; pbcB = totalsubBpbc)
+        isempty(subsystems) && return ones(ET,1,1)
+        all(i -> 1 <= i <= k_old, subsystems) && allunique(subsystems) ||
+            throw(ArgumentError("invalid reference subsystem"))
+        mask = sum(i -> 1 << (k_old-i), subsystems)
+        return _reference_prefix_rdm(reshape(state,len_F,:), mask)
     end
+    ref_model = AnyonModel(SpinHalf(), k_old; model_type = :Ising, pbc = false)
+    return disjoint_rdm(ref_model, model, Int[], subsystems, state;
+        pbcB = length(subsystems) == model.N)
+end
 
-
+# Prefix labels are ordered from the most significant reference bit.
+# Sum each matrix element in the same environment order as disjoint_rdm.
+function _reference_prefix_rdm(frame, mask)
+    labels = 0:size(frame,2)-1
+    kept = [r for r in labels if (r & mask) == r]
+    ρ = zeros(eltype(frame), length(kept), length(kept))
+    for env in labels
+        iszero(env & mask) || continue
+        @inbounds for b in eachindex(kept), a in eachindex(kept)
+            j, k = env + kept[a] + 1, env + kept[b] + 1
+            value = ρ[a,b]
+            for i in axes(frame,1)
+                value += frame[i,j] * conj(frame[i,k])
+            end
+            ρ[a,b] = value
+        end
+    end
+    return ρ
 end
 
 """
@@ -564,7 +546,7 @@ Perform a single measurement layer evolution on a state with reference qubits.
 - `Measurement_outcome_boundary`: A struct containing:
   - `state::Vector{T}`: Post-measurement state
   - `sample::BitVector`: Measurement outcomes for this layer
-  - `free_energy::Float64`: Free energy contribution from this layer
+  - `free_energy::Float32`: Free energy contribution from this layer
 
 # Notes
 - In `:Born` mode, samples are generated probabilistically via Born rule
@@ -580,45 +562,60 @@ function reference_boundary_evolution(
     mode = measure_config.mode
     mode ∈ (:sample, :Born) || error("mode must be one of :sample, :Born")
 
-
-    basis_F = anyon_basis(model)
-
-    len_F = length(basis_F)
-    # old reference qubit number, k_old
-    k_old = round(Int, log2(length(state) ÷ len_F))
-
-    # Noting that basis is not consisten with state, but extended_basis is.
-    extended_basis = build_extended_basis(k_old, basis_F)
-
     τ = measure_config.τ
     τ_eff = measure_config.enable_τ_eff ? τ/2 : τ
-    verbose = measure_config.verbose
-    if mode == :sample
-        N = model.N
-        size(sample, 1) == _samples_per_layer(model) ||
-            error("sample size mismatch with anyon_model $(N)")
-        verbose && @info "Using given sample evolution mode"
-        _reference_apply_measurement_layer(
-            model,
-            τ_eff,
-            state,
-            sample,
-            layer_idx;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
-    elseif mode == :Born
-        verbose && @info "Using Born rule driven evolution mode"
-        _reference_stochastic_measurement_layer(
-            model,
-            τ_eff,
-            state,
-            measure_config.rng,
-            layer_idx;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
+    rng = mode == :Born ? measure_config.rng : nothing
+    mode == :sample && isnothing(sample) && error("Missing measurement sample")
+    return _reference_boundary(model, τ_eff, state, layer_idx, rng, sample;
+        verbose=measure_config.verbose)
+end
+
+function _reference_frame(state, basis)
+    n = _reference_columns(state, length(basis))
+    return reshape(copy(state), length(basis), n)
+end
+
+function _reference_boundary(model, τ, state, layer_idx, rng, sample; verbose=false)
+    basis = anyon_basis(model)
+    frame = _reference_frame(state, basis)
+    config = _obtain_measurement_config(model, layer_idx, τ)
+    record = isnothing(rng) ? sample : BitVector(undef,length(first(config)))
+    frame, _, cost = _reference_frame_layer!(frame, similar(frame), basis, config, record, rng, verbose)
+    return Measurement_outcome_boundary(vec(frame), record, cost)
+end
+
+# The columns are coherent reference sectors, not independent trajectories.
+# One joint probability and one outcome apply to the entire frame. Replay
+# uses the selected branch norm, while Born retains the original 1-p₀ rule.
+function _reference_frame_layer!(frame, buffer, basis, config, record, rng, verbose)
+    sites, model, strength = config
+    length(record) == length(sites) || throw(DimensionMismatch("invalid reference layer size"))
+    cost = isnothing(rng) ? zero(real(eltype(frame))) : 0.0
+    for (column, site) in enumerate(sites)
+        sign = isnothing(rng) ? record[column] : false
+        _measuremap_frame_impl!(buffer, basis, model, strength, frame, site, sign)
+        probability = sum(abs2, buffer)
+        if !isnothing(rng)
+            random_number = rand(rng)
+            verbose && @show random_number
+            record[column] = !(random_number < probability)
+            if record[column]
+                _measuremap_frame_impl!(buffer, basis, model, strength, frame, site, true)
+                probability = 1 - probability
+            end
+        end
+        cost -= log(probability)
+        verbose && @show -log(probability)
+        buffer .*= inv(sqrt(probability))
+        frame, buffer = buffer, frame
     end
+    return frame, buffer, Float32(cost)
+end
+
+function _check_reference_basis(model, state, extended_basis, k_old)
+    num_digits(eltype(extended_basis)) == model.N + k_old &&
+        length(extended_basis) == length(state) ||
+        throw(DimensionMismatch("incompatible extended basis"))
 end
 
 
@@ -651,44 +648,8 @@ function _reference_apply_measurement_layer(
     k_old::Int64 = 1,
 ) where {ET,newT}
 
-    total_free_energy = zero(real(ET))
-    measurement_sites, measure_anyon_model, measurement_strength =
-        _obtain_measurement_config(model, layer_idx, τ)
-
-    N = model.N
-    T = BitStr{N,Int}
-    pretype = BitStr{k_old,Int}
-
-    # Pre-allocate buffer to avoid per-site allocations
-    l = length(extended_basis)
-    buf = Vector{ET}(undef, l)
-    current_state = copy(state)
-
-    for (idx, sign) in enumerate(layer_sample)
-        # Apply measurement into pre-allocated buffer
-        fill!(buf, zero(ET))
-        _reference_measuremap_impl!(
-            buf,
-            measure_anyon_model,
-            T,
-            pretype,
-            measurement_strength,
-            current_state,
-            measurement_sites[idx],
-            sign,
-            extended_basis,
-        )
-        prob = sum(abs2, buf)
-        total_free_energy += -log(prob)
-        buf .*= inv(sqrt(prob))
-        current_state, buf = buf, current_state  # swap buffers
-    end
-
-    return Measurement_outcome_boundary(
-        current_state,
-        layer_sample,
-        Float32(total_free_energy),
-    )
+    _check_reference_basis(model, state, extended_basis, k_old)
+    return _reference_boundary(model, τ, state, layer_idx, nothing, layer_sample)
 end
 
 
@@ -724,69 +685,8 @@ function _reference_stochastic_measurement_layer(
     verbose::Bool = false,
 ) where {T,newT}
 
-    measurement_sites, measure_anyon_model, measurement_strength =
-        _obtain_measurement_config(model, layer_idx, τ_eff)
-    n = length(measurement_sites)
-    sample = BitVector(undef, n)
-    F_layer = 0.0
-
-    N = model.N
-    TT = BitStr{N,Int}
-    pretype = BitStr{k_old,Int}
-
-    # Pre-allocate buffers to avoid per-site allocations
-    l = length(extended_basis)
-    buf0 = Vector{T}(undef, l)
-    buf1 = Vector{T}(undef, l)
-    current_state = copy(state)
-
-    for (i, site) in enumerate(measurement_sites)
-        # Compute 0-branch into pre-allocated buffer
-        fill!(buf0, zero(T))
-        _reference_measuremap_impl!(
-            buf0,
-            measure_anyon_model,
-            TT,
-            pretype,
-            measurement_strength,
-            current_state,
-            site,
-            false,
-            extended_basis,
-        )
-        p0 = sum(abs2, buf0)
-        p1 = 1 - p0
-
-        random_number = rand(rng)
-        verbose && @show random_number
-        if random_number < p0
-            sample[i] = false
-            buf0 .*= inv(sqrt(p0))
-            current_state, buf0 = buf0, current_state  # swap buffers
-            F_layer += -log(p0)
-            verbose && @show -log(p0)
-        else
-            # Compute 1-branch only when needed
-            fill!(buf1, zero(T))
-            _reference_measuremap_impl!(
-                buf1,
-                measure_anyon_model,
-                TT,
-                pretype,
-                measurement_strength,
-                current_state,
-                site,
-                true,
-                extended_basis,
-            )
-            sample[i] = true
-            buf1 .*= inv(sqrt(p1))
-            current_state, buf1 = buf1, current_state  # swap buffers
-            F_layer += -log(p1)
-            verbose && @show -log(p1)
-        end
-    end
-    return Measurement_outcome_boundary(current_state, sample, Float32(F_layer))
+    _check_reference_basis(model, state, extended_basis, k_old)
+    return _reference_boundary(model, τ_eff, state, layer_idx, rng, nothing; verbose)
 end
 
 
@@ -804,9 +704,9 @@ Perform bulk measurement evolution from t₁ to t₂ on quantum state with refer
 
 # Returns
 - `Measurement_outcome_bulk`: A struct containing:
-  - `states::Vector{Vector{T}}`: Intermediate states at each time step
+  - `state::Vector{T}`: Final joint state
   - `samples::BitMatrix`: Measurement outcome sequences
-  - `free_energys::Vector{Float64}`: Free energy for each layer
+  - `free_energys::Vector{Float32}`: Free energy for each layer
 
 # Notes
 - In `:Born` mode, samples are generated probabilistically via Born rule
@@ -822,36 +722,32 @@ function reference_bulk_evolution(
     mode = measure_config.mode
     mode ∈ (:sample, :Born) || error("mode must be one of :sample, :Born")
 
-    basis_F = anyon_basis(model)
-    len_F = length(basis_F)
+    mode == :sample && isnothing(samples) && error("When mode=:sample, samples must be provided as BitMatrix")
+    return _reference_evolve(model, state, measure_config, mode == :Born ? nothing : samples,
+        anyon_basis(model), false)
+end
 
-    # Deduce k_old from state length
-    k_old = round(Int, log2(length(state) ÷ len_F))
-    length(state) == (2^k_old * len_F) ||
-        error("state length is not compatible with ($(k_old), $(N))")
-
-    # Build extended basis
-    extended_basis = build_extended_basis(k_old, basis_F)
-
-    current_state = copy(state)
-    if mode == :Born
-        return _reference_born_measure(
-            model,
-            current_state,
-            measure_config;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
-    elseif mode == :sample
-        return _reference_sample_measure(
-            model,
-            current_state,
-            samples,
-            measure_config;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
+function _reference_evolve(model, state, config, fixed, basis, track_reference_entropy)
+    periods = config.t₂ - config.t₁ + 1
+    periods >= 0 || error("t₂ must be >= t₁")
+    dims = (2periods, _samples_per_layer(model))
+    samples = isnothing(fixed) ? BitMatrix(undef,dims) : fixed
+    size(samples) == dims || error("sample size should be $dims")
+    rng = isnothing(fixed) ? config.rng : nothing
+    frame = _reference_frame(state, basis)
+    buffer = similar(frame)
+    costs = zeros(Float32,2periods)
+    entropies = zeros(Float32,periods)
+    for layer in 1:2periods
+        τ = layer == 2periods && config.enable_τ_eff ? config.τ/2 : config.τ
+        schedule = _obtain_measurement_config(model, layer, τ)
+        frame, buffer, costs[layer] = _reference_frame_layer!(frame, buffer, basis,
+            schedule, view(samples,layer,:), rng, config.verbose && isnothing(fixed))
+        if track_reference_entropy && iseven(layer)
+            entropies[layer÷2] = ee(_reference_prefix_rdm(frame, size(frame,2)-1))
+        end
     end
+    return Measurement_outcome_bulk(vec(frame), samples, costs, entropies)
 end
 
 """
@@ -860,7 +756,7 @@ end
 
 Evolve a reference qubit state using probabilistic Born-rule sampling.
 
-This internal helper function is called by `reference_bulk_evolution` when `mode` is `:Born`.
+This compatibility entry point accepts a prebuilt extended basis.
 
 # Arguments
 - `model::AnyonModel`: The anyon model.
@@ -873,9 +769,9 @@ This internal helper function is called by `reference_bulk_evolution` when `mode
 
 # Returns
 - `Measurement_outcome_bulk`: A struct containing:
-  - `states::Vector{Vector{ET}}`: Intermediate states at each full time step.
+  - `state::Vector{ET}`: Final joint state.
   - `samples::BitMatrix`: The generated measurement outcome sequences.
-  - `free_energys::Vector{Float64}`: The free energy for each measurement layer.
+  - `free_energys::Vector{Float32}`: The free energy for each measurement layer.
 """
 function _reference_born_measure(
     model::AnyonModel{AT},
@@ -885,66 +781,9 @@ function _reference_born_measure(
     k_old::Int64 = 1,
     track_reference_entropy::Bool = false,
 ) where {AT,ET,newT}
-    n_measure = _samples_per_layer(model)
-    τ = measure_config.τ
-    t₁ = measure_config.t₁
-    t₂ = measure_config.t₂
-    rng = measure_config.rng
-    enable_τ_eff = measure_config.enable_τ_eff
-    verbose = measure_config.verbose
-
-    Δt = t₂ - t₁ + 1
-    Δt >= 0 || error("t₂ must be >= t₁")
-    D = Δt * 2 # number of layers to evolve
-
-    # Initialize sample matrix
-    samples = BitMatrix(undef, (D, n_measure))
-    sample_free_energy = zeros(Float32, D)
-    entanglement_entropys = zeros(Float32, Δt)
-
-    for period = 1:Δt
-        τ_eff = (period == Δt && enable_τ_eff) ? τ/2 : τ
-
-        outcome1 = _reference_stochastic_measurement_layer(
-            model,
-            τ,
-            current_state,
-            rng,
-            2*period-1;
-            extended_basis = extended_basis,
-            k_old = k_old,
-            verbose = verbose,
-        )
-        current_state = outcome1.state
-        samples[2*period-1, :] = outcome1.sample
-        sample_free_energy[2*period-1] = outcome1.free_energy
-
-        outcome2 = _reference_stochastic_measurement_layer(
-            model,
-            τ_eff,
-            current_state,
-            rng,
-            2*period;
-            extended_basis = extended_basis,
-            k_old = k_old,
-            verbose = verbose,
-        )
-        current_state = outcome2.state
-        samples[2*period, :] = outcome2.sample
-        sample_free_energy[2*period] = outcome2.free_energy
-
-        if track_reference_entropy
-            reference_density_matrix = reference_rdm(model, collect(1:k_old), current_state)
-            entanglement_entropys[period] = Float32(ee(reference_density_matrix))
-        end
-    end
-
-    return Measurement_outcome_bulk(
-        current_state,
-        samples,
-        sample_free_energy,
-        entanglement_entropys,
-    )
+    _check_reference_basis(model, current_state, extended_basis, k_old)
+    return _reference_evolve(model, current_state, measure_config, nothing,
+        anyon_basis(model), track_reference_entropy)
 end
 
 """
@@ -1014,29 +853,9 @@ function topological_charge_sharpening(
     # build_extended_basis orders the ancilla-|0⟩ block before the ancilla-|1⟩ block.
     joint_state = vcat(state_yτ, state_y₁)
     joint_state ./= norm(joint_state)
-    extended_basis = build_extended_basis(1, basis)
-
-    if mode == :Born
-        return _reference_born_measure(
-            model,
-            joint_state,
-            measure_config;
-            extended_basis = extended_basis,
-            k_old = 1,
-            track_reference_entropy = true,
-        )
-    end
-
-    isnothing(samples) && error("When mode=:sample, samples must be provided as BitMatrix")
-    return _reference_sample_measure(
-        model,
-        joint_state,
-        samples,
-        measure_config;
-        extended_basis = extended_basis,
-        k_old = 1,
-        track_reference_entropy = true,
-    )
+    mode == :sample && isnothing(samples) && error("When mode=:sample, samples must be provided as BitMatrix")
+    return _reference_evolve(model, joint_state, measure_config,
+        mode == :Born ? nothing : samples, basis, true)
 end
 
 """
@@ -1046,7 +865,7 @@ end
 
 Evolve a reference qubit state using a predefined measurement trajectory.
 
-This internal helper function is called by `reference_bulk_evolution` when `mode` is `:sample`.
+This compatibility entry point accepts a prebuilt extended basis.
 
 # Arguments
 - `model::AnyonModel`: The anyon model.
@@ -1060,9 +879,9 @@ This internal helper function is called by `reference_bulk_evolution` when `mode
 
 # Returns
 - `Measurement_outcome_bulk`: A struct containing:
-  - `states::Vector{Vector{ET}}`: Intermediate states at each full time step.
+  - `state::Vector{ET}`: Final joint state.
   - `samples::BitMatrix`: The input measurement outcome sequences.
-  - `free_energys::Vector{Float64}`: The free energy for each measurement layer.
+  - `free_energys::Vector{Float32}`: The free energy for each measurement layer.
 """
 function _reference_sample_measure(
     model::AnyonModel{AT},
@@ -1073,63 +892,9 @@ function _reference_sample_measure(
     k_old::Int64 = 1,
     track_reference_entropy::Bool = false,
 ) where {AT,ET,newT}
-    n_measure = _samples_per_layer(model)
-    τ = measure_config.τ
-    t₁ = measure_config.t₁
-    t₂ = measure_config.t₂
-    enable_τ_eff = measure_config.enable_τ_eff
-
-    Δt = t₂ - t₁ + 1
-    # Debug: verbose && @show size(samples), Δt, t₁, t₂ ,Δt * 2
-    Δt >= 0 || error("t₂ must be >= t₁")
-    D = Δt * 2 # number of layers to evolve
-
-    # Validate sample matrix
-    isnothing(samples) && error("When mode=:sample, samples must be provided as BitMatrix")
-    size(samples) == (D, n_measure) || error("sample size should be ($D, $n_measure)")
-
-    sample_free_energy = zeros(Float32, D)
-    entanglement_entropys = zeros(Float32, Δt)
-
-    for period = 1:Δt
-        τ_eff = (period == Δt && enable_τ_eff) ? τ/2 : τ
-
-        outcome1 = _reference_apply_measurement_layer(
-            model,
-            τ,
-            current_state,
-            samples[2*period-1, :],
-            2*period-1;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
-        current_state = outcome1.state
-        sample_free_energy[2*period-1] = outcome1.free_energy
-
-        outcome2 = _reference_apply_measurement_layer(
-            model,
-            τ_eff,
-            current_state,
-            samples[2*period, :],
-            2*period;
-            extended_basis = extended_basis,
-            k_old = k_old,
-        )
-        current_state = outcome2.state
-        sample_free_energy[2*period] = outcome2.free_energy
-
-        if track_reference_entropy
-            reference_density_matrix = reference_rdm(model, collect(1:k_old), current_state)
-            entanglement_entropys[period] = Float32(ee(reference_density_matrix))
-        end
-    end
-
-    return Measurement_outcome_bulk(
-        current_state,
-        samples,
-        sample_free_energy,
-        entanglement_entropys,
-    )
+    _check_reference_basis(model, current_state, extended_basis, k_old)
+    return _reference_evolve(model, current_state, measure_config, samples,
+        anyon_basis(model), track_reference_entropy)
 end
 
 
@@ -1174,7 +939,7 @@ This function avoids recomputing the forward evolution up to time `t₁` by usin
 - `Measurement_outcome_bulk`: A struct containing:
   - `states::Vector{ET}`: State evolution trajectory with reference qubits
   - `samples::BitMatrix`: Measurement samples used for the evolution
-  - `free_energys::Vector{Float64}`: Free energy calculated for each layer
+  - `free_energys::Vector{Float32}`: Free energy calculated for each layer
 
 # Correlation Types
 Based on `δt = t₂ - t₁` and `δx = |x₂ - x₁|`:
@@ -1325,7 +1090,7 @@ function reference_evolution(
             reference_bulk_evolution(model, state1, config1, sample[(2*t₁+1):(2*t₂), :])
 
         # 4) add reference qubit 2 at x₂ at time slice t₂
-        @show typeof(outcome1.state), size(outcome1.state)
+        verbose && @show typeof(outcome1.state), size(outcome1.state)
         state2 = add_reference_qubits(model, outcome1.state, x₂; verbose = verbose)
 
         # 5) t₂ → D evolution

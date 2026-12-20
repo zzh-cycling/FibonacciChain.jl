@@ -35,15 +35,22 @@ end
 
 function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
     warmup,final_periods,nparticles,ess_threshold,terminal_half_strength=false,
-    parallel_particles=false,prefix=nothing)
+    parallel_particles=false,prefix=nothing,pair_buffers=nothing)
     (; L,initial) = geometry
     x1=separation==0 ? 1 : L÷2+1
     x2=L÷2+1
     bits1 = separation==0 ? geometry.spatial : geometry.temporal
     bits2 = geometry.temporal
+    # Reference insertion visits particles serially, even for threaded layers.
+    # Each probe inserts R2 exactly once per particle.
+    next_pair = Ref(0)
     function insert(time,state)
         time==warmup && (state=_copy_reference_bit(state, bits1))
-        time==warmup+separation && (state=_copy_reference_bit(state, bits2))
+        if time == warmup + separation
+            isnothing(pair_buffers) && return _copy_reference_bit(state, bits2)
+            next_pair[] += 1
+            return _copy_reference_bit!(pair_buffers[next_pair[]], state, bits2)
+        end
         return state
     end
     total=warmup+separation+final_periods
@@ -52,7 +59,7 @@ function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
         nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles)
     entropies=zeros(3,nparticles)
     for (i,state) in enumerate(population.states)
-        entropies[:,i]=collect(_reference_pair_entropies(state))
+        entropies[1,i], entropies[2,i], entropies[3,i] = _reference_pair_entropies(state)
     end
     correlations=vec(entropies[1,:]+entropies[2,:]-entropies[3,:])
     return (;population...,beta,warmup,separation,final_periods,x1,x2,
@@ -82,16 +89,28 @@ function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
     spatial=zeros(length(seeds));temporal=zeros(length(seeds),length(separations))
     options = (;gamma_even=gamma,gamma_odd=gamma,beta,h=nothing,nparticles,
         ess_threshold,parallel_particles)
+    # Only the records and observables survive a scan iteration.
+    pair_buffers = [similar(geometry.initial,length(geometry.basis),4) for _ in 1:nparticles]
+    insert_first(_,state) = _copy_reference_bit(state, geometry.temporal)
     for (i,seed) in enumerate(seeds)
         prefix = warmup == 0 ? nothing : _biased_smc(L,warmup;options...,seed,
             initial_state=geometry.initial,geometry,continuing=true)
         for (j,separation) in enumerate([0;separations])
+            # All temporal probes share the filtering population up to R2.
+            # With no tail, leave the last period to the branch so its final
+            # layer skips resampling, as in the standalone circuit.
+            stop = warmup + separation - Int(iszero(final_periods))
+            if stop > (isnothing(prefix) ? 0 : prefix.t)
+                prefix = _biased_smc(L,stop;options...,seed,geometry,prefix,
+                    initial_state=geometry.initial,continuing=true,
+                    state_transform=insert_first,transform_times=(warmup,))
+            end
             # With no remaining measurement the last warmup layer is terminal.
             shared = separation + final_periods == 0 ? nothing : prefix
             result = _biased_probe(geometry,separation,seed;options...,warmup,
-                final_periods,prefix=shared)
+                final_periods,prefix=shared,pair_buffers)
             j==1 ? (spatial[i]=result.correlation) : (temporal[i,j-1]=result.correlation)
-            saved=(;(key=>value for (key,value) in pairs(result) if key!=:states)...)
+            saved = Base.structdiff(result, (; states=nothing))
             jldsave(joinpath(output,"dt$(separation)_population$(seed).jld2"),true;saved...)
         end
     end

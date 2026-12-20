@@ -234,21 +234,25 @@ end
     end
 end
 
-@testset "Shared SMC warmup preserves the terminal resampling boundary" begin
+@testset "Shared SMC prefixes preserve records and terminal resampling" begin
     mktempdir() do dir
-        for final_periods in (0,2)
-            path = joinpath(dir,string(final_periods))
-            run_biased_correlation_scan(6,0.8,1.0,3,final_periods,[1,3],1:2,path;
-                nparticles=13,ess_threshold=1.0,bootstrap_samples=0,parallel_particles=true)
-            for seed in 1:2, dt in (0,1,3)
+        for (warmup, final_periods, threshold) in ((3,0,1.0), (3,2,1.0), (0,0,0.0), (0,2,0.8))
+            path = joinpath(dir,"w$(warmup)_f$(final_periods)")
+            run_biased_correlation_scan(6,0.8,1.0,warmup,final_periods,[1,2,5],1:2,path;
+                nparticles=13,ess_threshold=threshold,bootstrap_samples=0,parallel_particles=true)
+            for seed in 1:2, dt in (0,1,2,5)
                 direct = biased_reference_sample(6,dt,seed;gamma_even=0.8,beta=1.0,
-                    warmup=3,final_periods,nparticles=13,ess_threshold=1.0)
+                    warmup,final_periods,nparticles=13,ess_threshold=threshold)
                 saved = load(joinpath(path,"dt$(dt)_population$(seed).jld2"))
+                @test !haskey(saved,"states")
                 for key in (:samples,:weights,:resampled_layers,:record_free_energy,
-                            :logZ,:ess_history,:correlation)
+                            :A_odd,:A_even,:logZ,:ess_history,:reference_entropies,
+                            :correlations,:correlation)
                     @test saved[string(key)] == getproperty(direct,key)
                 end
-                @test (6 in direct.resampled_layers) == (dt + final_periods > 0)
+                if warmup == 3
+                    @test (6 in direct.resampled_layers) == (dt + final_periods > 0)
+                end
             end
         end
     end

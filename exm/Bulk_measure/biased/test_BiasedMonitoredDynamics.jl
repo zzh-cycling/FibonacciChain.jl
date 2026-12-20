@@ -180,3 +180,27 @@ end
         @test minimum(eigvals(Hermitian(result.rho))) >= -1e-12
     end
 end
+
+@testset "Systematic resampling reuses unselected buffers" begin
+    for parents in ([1,1,1,1,1], [2,2,3,5,5], [1,2,3,3,3], [5,5,5,5,5])
+        states = [fill(i,3,2) for i in eachindex(parents)]
+        expected = copy.(states[parents])
+        children = _biased_descendants(states, parents)
+        @test children == expected
+        @test allunique(objectid.(children))
+        @test Set(objectid.(children)) == Set(objectid.(states))
+    end
+end
+
+@testset "Contiguous fusion paths agree with the projector" begin
+    L = 12
+    model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+    basis = anyon_basis(model)
+    state = normalize(randn(MersenneTwister(93),ComplexF64,length(basis),4))
+    for site in (1,2,4,5,L)
+        gate = _fib_path_blocks(basis,L,site)
+        P = FibonacciChain.measure_matrix(model,Inf,site,true)
+        expected = 0.3*state + 0.6*(P*state)
+        @test _biased_apply!(copy(state),gate,0.9,0.3,1.0) ≈ expected atol=1e-13
+    end
+end

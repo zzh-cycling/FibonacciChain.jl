@@ -114,21 +114,7 @@ function _biased_apply!(state, gate, vacuum, tau, scale)
     a = (vacuum*s + tau*s^2)*scale
     b = ((vacuum-tau)*s*sqrt(s))*scale
     d = (vacuum*s^2 + tau*s)*scale
-    @inbounds for r in axes(state,2)
-        @simd for k in eachindex(gate.zero)
-            i, j = gate.zero[k], gate.one[k]
-            x, y = state[i,r], state[j,r]
-            state[i,r] = a*x + b*y
-            state[j,r] = b*x + d*y
-        end
-        @simd for k in eachindex(gate.vacuum)
-            state[gate.vacuum[k],r] *= vacuum*scale
-        end
-        @simd for k in eachindex(gate.tau)
-            state[gate.tau[k],r] *= tau*scale
-        end
-    end
-    return state
+    return _fib_apply_blocks!(state, state, gate, a, b, d, vacuum*scale, tau*scale)
 end
 
 """
@@ -258,11 +244,27 @@ function _biased_layer!(states, gates, sites, amplitudes, field, rng, counts, co
     samples[layer,:,:] = bits
 end
 
-# Systematic parents are sorted. Reuse one copy of each selected state and
-# give siblings independent storage before their next in-place update.
+# Systematic parents are sorted. Give each sibling the buffer of an
+# unselected particle. Never overwrite a parent still needed by the layer.
 function _biased_descendants(states, parents)
-    return [i > 1 && parents[i] == parents[i-1] ? copy(states[parents[i]]) :
-        states[parents[i]] for i in eachindex(parents)]
+    children = similar(states)
+    spare = cursor = 1
+    for i in eachindex(parents)
+        src = states[parents[i]]
+        if i == 1 || parents[i] != parents[i-1]
+            children[i] = src
+            continue
+        end
+        while cursor <= length(parents) && parents[cursor] <= spare
+            parents[cursor] == spare && (spare += 1)
+            cursor += 1
+        end
+        dest = states[spare]
+        children[i] = size(dest) == size(src) && typeof(dest) == typeof(src) ?
+            copyto!(dest, src) : copy(src)
+        spare += 1
+    end
+    return children
 end
 
 # Keep one physical record per layer. Walk back through resampling only once
@@ -320,7 +322,7 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
         parallel_particles)
 end
 
-# A reusable prefix is an in-memory filtering population before R1. Its last
+# A reusable prefix is an in-memory filtering population before R1 or R2. Its last
 # layer is an interior layer of every continuation, including the resampling
 # decision. Keep the log weights and RNG exactly as in the uninterrupted run.
 function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_threshold,
@@ -338,7 +340,9 @@ function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_thres
     else
         (; basis, projector_maps) = geometry
     end
-    state = if initial_state isa AbstractMatrix
+    state = if !isnothing(prefix)
+        nothing
+    elseif initial_state isa AbstractMatrix
         size(initial_state,1)==length(basis) && size(initial_state,2)>0 &&
             isfinite(norm(initial_state)) && norm(initial_state)>0 ||
             throw(ArgumentError("invalid joint initial state"))
@@ -365,7 +369,10 @@ function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_thres
     else
         start = prefix.t
         start < t || error("a shared filtering prefix requires a nonempty continuation")
-        states = copy.(prefix.states)
+        # The scan advances its sole prefix in place. A branch starting
+        # with a copy insertion already creates private state matrices.
+        inserts = !isnothing(transform_times) && start in transform_times
+        states = continuing || inserts ? prefix.states : copy.(prefix.states)
         counts = copy(prefix.counts)
         record_free_energy = copy(prefix.record_free_energy)
         weights = copy(prefix.weights)

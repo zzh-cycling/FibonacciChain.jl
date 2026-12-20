@@ -1540,3 +1540,75 @@ end
         end
     end
 end
+
+@testset "Staggered scan reuses private pair buffers across separations" begin
+    include(joinpath(@__DIR__, "../exm/Bulk_measure/staggered/staggered_corr_calculate.jl"))
+    mktempdir() do dir
+        # A zero-strength layer skips all swaps. With L/2 odd the final
+        # pair alternates between the two buffers on successive periods.
+        for tail in (0,3)
+            path = joinpath(dir,string(tail))
+            run_staggered_correlation_scan(10,0.0,0.7,2,tail,[1,2,5],1:2,path;
+                bootstrap_samples=0)
+            for seed in 1:2, dt in (0,1,2,5)
+                direct = staggered_reference_sample(10,0.0,0.7,dt,seed;
+                    warmup=2,final_periods=tail)
+                saved = JLD2.load(joinpath(path,"dt$(dt)_seed$(seed).jld2"))
+                @test !haskey(saved,"state")
+                for key in (:samples,:sample_free_energy,:reference_entropies,:correlation)
+                    @test saved[string(key)] == getproperty(direct,key)
+                end
+            end
+        end
+    end
+end
+
+@testset "Reference frames match independent physical maps" begin
+    rng = MersenneTwister(532)
+    L = 6
+    models = (AnyonModel(FibonacciAnyon(),L;pbc=true),
+        AnyonModel(FibonacciAnyon(),L;pbc=false),
+        AnyonModel(SpinHalf(),L;model_type=:Ising,measure_operator=:X),
+        AnyonModel(SpinHalf(),L;model_type=:Ising,measure_operator=:ZZ))
+    for model in models, k in (0,1,3)
+        basis = anyon_basis(model)
+        ext = FibonacciChain.build_extended_basis(k,basis)
+        state = normalize(randn(rng,ComplexF64,length(ext)))
+        original = copy(state)
+        frame = reshape(state,length(basis),:)
+        for site in (model.pbc ? (1,3,L) : (2,L-1)), sign in (false,true), τ in (0.0,0.7,Inf)
+            expected = FibonacciChain.measure_matrix(model,τ,site,sign)*frame
+            dest = fill(ComplexF64(NaN),length(state))
+            FibonacciChain.reference_measuremap!(dest,model,BitStr{L,Int},BitStr{k,Int},
+                τ,state,site,sign;extended_basis=ext)
+            @test dest ≈ vec(expected) atol=1e-13
+        end
+        @test state == original
+        @test add_reference_qubits(model,state,2;k_new=0) ≈ state atol=1e-14
+        if k == 3
+            ref = AnyonModel(SpinHalf(),k;model_type=:Ising,pbc=false)
+            for subset in ([1],[3],[1,3],[2,3],[1,2,3])
+                expected = FibonacciChain.disjoint_rdm(ref,model,subset,Int[],state)
+                @test reference_rdm(model,subset,state) ≈ expected atol=1e-13
+            end
+        end
+    end
+end
+
+@testset "Reference Born and replay share a normalized joint frame" begin
+    for model in (AnyonModel(FibonacciAnyon(),8;pbc=true),
+                  AnyonModel(SpinHalf(),6;model_type=:Ising,pbc=true))
+        rng = MersenneTwister(77)
+        state = normalize(randn(rng,ComplexF64,4length(anyon_basis(model))))
+        original = copy(state)
+        for half in (false,true)
+            options = (;τ=0.9,t₂=4,enable_τ_eff=half)
+            born = reference_bulk_evolution(model,state,MeasureConfig(;options...,rng,mode=:Born))
+            replay = reference_bulk_evolution(model,state,MeasureConfig(;options...,mode=:sample),born.samples)
+            @test state == original
+            @test norm(born.state) ≈ 1 atol=1e-12
+            @test replay.state ≈ born.state atol=1e-12
+            @test replay.free_energys ≈ born.free_energys atol=1e-6
+        end
+    end
+end

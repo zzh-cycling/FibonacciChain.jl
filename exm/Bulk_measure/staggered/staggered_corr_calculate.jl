@@ -14,10 +14,13 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
     spatial = zeros(length(seeds))
     temporal = zeros(length(seeds), length(separations))
     gate_cache = StaggeredGateCache(L)
+    plan = _staggered_reference_plan(L, (λ_odd,λ_even), gate_cache)
+    masks = _staggered_reference_masks(L, plan.basis)
     save_lock = ReentrantLock()
     Threads.@threads :dynamic for i in eachindex(seeds)
         seed = seeds[i]
-        warmup_data = staggered_reference_warmup(L, λ_even, λ_odd, warmup, seed; gate_cache)
+        warmup_data = _staggered_reference_warmup(plan, warmup, seed, nothing)
+        pair_buffers = ntuple(_ -> Matrix{Float64}(undef,length(plan.basis),4), 2)
         function save_sample(result)
             separation = result.separation
             if separation == 0
@@ -25,7 +28,7 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
             else
                 temporal[i,searchsortedfirst(separations,separation)] = result.correlation
             end
-            saved = (; (key => value for (key, value) in pairs(result) if key != :state)...)
+            saved = Base.structdiff(result, (; state=nothing))
             path = joinpath(output, "dt$(separation)_seed$(seed).jld2")
             lock(save_lock) do
                 jldsave(path; saved...)
@@ -35,7 +38,7 @@ function run_staggered_correlation_scan(L, λ_even, λ_odd, warmup, final_period
         # Spatial R1 is antipodal. Temporal R1 is always at L÷2+1.
         for probes in ((0,), separations)
             _staggered_reference_series(save_sample, L, (λ_odd,λ_even), probes, seed;
-                warmup, final_periods, warmup_data, gate_cache)
+                warmup, final_periods, warmup_data, gate_cache, masks, pair_buffers)
         end
         println("Completed seed $seed ($(i)/$(length(seeds)))")
     end

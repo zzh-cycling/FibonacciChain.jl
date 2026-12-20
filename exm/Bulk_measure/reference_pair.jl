@@ -2,10 +2,20 @@
 # one bit, so each amplitude goes into the same column or the upper half.
 function _copy_reference_bit(state::AbstractMatrix, bits)
     d, n = size(state)
+    return _copy_reference_bit!(Matrix{eltype(state)}(undef,d,2n), state, bits)
+end
+
+function _copy_reference_bit!(result, state::AbstractMatrix, bits)
+    d, n = size(state)
     length(bits) == d || throw(DimensionMismatch("invalid reference bit mask"))
-    result = zeros(eltype(state), d, 2n)
-    for j in 1:n, i in 1:d
-        result[i, bits[i] ? j+n : j] = state[i,j]
+    size(result) == (d,2n) || throw(DimensionMismatch("invalid reference buffer"))
+    for j in 1:n
+        @inbounds @simd for i in 1:d
+            x = state[i,j]
+            bit = bits[i]
+            result[i,j] = ifelse(bit, zero(x), x)
+            result[i,j+n] = ifelse(bit, x, zero(x))
+        end
     end
     # Match add_reference_qubits even if the incoming norm has drifted.
     result ./= norm(vec(result))

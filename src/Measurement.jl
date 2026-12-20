@@ -896,6 +896,32 @@ function _measuremap_impl!(
     return mapped_state
 end
 
+# Full Ising basis rows are the bit patterns plus one. X exchanges
+# two contiguous blocks, while ZZ is diagonal in their bond parity.
+function _ising_frame!(out, basis, model, τ, states, site, sign)
+    bit = 1 << (model.N-site)
+    w = _apply_result(model, τ, basis[1], site, sign)
+    if model.measure_operator == :X
+        @inbounds for r in axes(states,2), start in 1:2bit:size(states,1)
+            @simd for i in start:start+bit-1
+                x, y = states[i,r], states[i+bit,r]
+                out[i,r] = w.w1*x + w.w2*y
+                out[i+bit,r] = w.w2*x + w.w1*y
+            end
+        end
+    else
+        neighbor = site == model.N ? 1 << (model.N-1) : bit >> 1
+        other = _apply_result(model, τ, basis[1+bit], site, sign).w1
+        @inbounds for r in axes(states,2)
+            @simd for i in axes(states,1)
+                aligned = iszero((i-1) & bit) == iszero((i-1) & neighbor)
+                out[i,r] = (aligned ? w.w1 : other)*states[i,r]
+            end
+        end
+    end
+    return out
+end
+
 # Apply one measurement map to every column of a Lyapunov frame. The local
 # basis transition is independent of the frame index, so evaluate it once and
 # reuse it across columns instead of traversing the full basis for each state.
@@ -916,6 +942,10 @@ function _measuremap_frame_impl!(
 
     if _use_fib_map(model, idx, ET)
         return _fib_measuremap!(mapped_states, basis, model, τ, states, idx, sign)
+    elseif model isa AnyonModel{SpinHalf,:Ising} && l == 1 << model.N &&
+        ET <: Union{Float64,ComplexF64} && 1 <= idx <= model.N &&
+        (model.measure_operator == :X || (model.measure_operator == :ZZ && (model.pbc || idx < model.N)))
+        return _ising_frame!(mapped_states, basis, model, τ, states, idx, sign)
     end
     fill!(mapped_states, zero(ET))
     @inbounds for i = 1:l
