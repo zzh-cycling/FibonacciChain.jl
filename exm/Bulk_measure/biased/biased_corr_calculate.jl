@@ -16,11 +16,11 @@ mean, not a mean of resampled particles without weights, is `correlation`.
 function biased_reference_sample(L::Int,separation::Int,seed::Int;
     gamma_even::Real,gamma_odd::Real=gamma_even,beta::Real=0,h=nothing,
     warmup::Int,final_periods::Int,nparticles::Int=1000,ess_threshold::Real=0.5,
-    terminal_half_strength::Bool=false,parallel_particles::Bool=false)
+    terminal_half_strength::Bool=false,parallel_particles::Bool=false,fast_reductions::Bool=false)
     min(warmup,separation,final_periods)>=0 || throw(ArgumentError("negative time"))
     geometry = _biased_probe_geometry(L)
     return _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
-        warmup,final_periods,nparticles,ess_threshold,terminal_half_strength,parallel_particles)
+        warmup,final_periods,nparticles,ess_threshold,terminal_half_strength,parallel_particles,fast_reductions)
 end
 
 function _biased_probe_geometry(L)
@@ -33,7 +33,7 @@ end
 
 function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
     warmup,final_periods,nparticles,ess_threshold,terminal_half_strength=false,
-    parallel_particles=false,prefix=nothing,pair_buffers=nothing)
+    parallel_particles=false,fast_reductions=false,prefix=nothing,pair_buffers=nothing)
     (; L,initial) = geometry
     x1=separation==0 ? 1 : L÷2+1
     x2=L÷2+1
@@ -54,7 +54,7 @@ function _biased_probe(geometry,separation,seed;gamma_even,gamma_odd,beta,h,
     total=warmup+separation+final_periods
     population=_biased_smc(L,total;gamma_even,gamma_odd,beta,h,seed,geometry,prefix,
         transform_times=(warmup,warmup+separation),
-        nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles)
+        nparticles,ess_threshold,initial_state=initial,state_transform=insert,terminal_half_strength,parallel_particles,fast_reductions)
     entropies=zeros(3,nparticles)
     for (i,state) in enumerate(population.states)
         entropies[1,i], entropies[2,i], entropies[3,i] = _reference_pair_entropies(state)
@@ -72,10 +72,12 @@ Independent seeds label entire SMC populations, not particles. Bootstrap pairs
 whole population estimates across spatial and temporal probes. The standard
 cylinder crossing formula for alpha is a scaling assumption, not a guarantee.
 Records are stored as one bounded ensemble per population/probe on the compute host.
+The optional `fast_reductions=true` is applied to both the shared prefix and
+all probe branches. Leave it off for the original seed replay order.
 """
 function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
     separations,seeds,output;nparticles::Int=1000,ess_threshold::Real=0.5,
-    bootstrap_samples::Int=1000,parallel_particles::Bool=false)
+    bootstrap_samples::Int=1000,parallel_particles::Bool=false,fast_reductions::Bool=false)
     seeds=collect(seeds);separations=collect(separations)
     length(seeds)>=2 && allunique(seeds) || throw(ArgumentError("need independent population seeds"))
     !isempty(separations) && issorted(separations) && allunique(separations) &&
@@ -86,7 +88,7 @@ function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
     mkpath(output)
     spatial=zeros(length(seeds));temporal=zeros(length(seeds),length(separations))
     options = (;gamma_even=gamma,gamma_odd=gamma,beta,h=nothing,nparticles,
-        ess_threshold,parallel_particles)
+        ess_threshold,parallel_particles,fast_reductions)
     # Only the records and observables survive a scan iteration.
     pair_buffers = [similar(geometry.initial,length(geometry.basis),4) for _ in 1:nparticles]
     insert_first(_,state) = _copy_reference_bit(state, geometry.temporal)
@@ -109,6 +111,7 @@ function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
                 final_periods,prefix=shared,pair_buffers)
             j==1 ? (spatial[i]=result.correlation) : (temporal[i,j-1]=result.correlation)
             saved = Base.structdiff(result, (; states=nothing))
+            fast_reductions && (saved = (; saved..., fast_reductions))
             jldsave(joinpath(output,"dt$(separation)_population$(seed).jld2"),true;saved...)
         end
     end
@@ -119,14 +122,17 @@ function run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,
 end
 
 if abspath(PROGRAM_FILE)==@__FILE__
-    parallel_particles = length(ARGS) == 12 && last(ARGS) == "--parallel-particles"
-    length(ARGS) == 11 || parallel_particles || error(
-        "Usage: L gamma beta warmup final_periods dt_csv population_seed_start population_seed_end nparticles ess_threshold output [--parallel-particles]")
+    flags = ARGS[12:end]
+    length(ARGS) >= 11 && allunique(flags) &&
+        all(flag -> flag in ("--parallel-particles","--fast-reductions"), flags) || error(
+        "Usage: L gamma beta warmup final_periods dt_csv population_seed_start population_seed_end nparticles ess_threshold output [--parallel-particles] [--fast-reductions]")
+    parallel_particles = "--parallel-particles" in flags
+    fast_reductions = "--fast-reductions" in flags
     L=parse(Int,ARGS[1]);gamma,beta=parse.(Float64,ARGS[2:3])
     warmup,final_periods=parse.(Int,ARGS[4:5])
     separations=parse.(Int,split(ARGS[6],','))
     seeds=parse(Int,ARGS[7]):parse(Int,ARGS[8])
     summary=run_biased_correlation_scan(L,gamma,beta,warmup,final_periods,separations,seeds,ARGS[11];
-        nparticles=parse(Int,ARGS[9]),ess_threshold=parse(Float64,ARGS[10]),parallel_particles)
+        nparticles=parse(Int,ARGS[9]),ess_threshold=parse(Float64,ARGS[10]),parallel_particles,fast_reductions)
     println("alpha=$(summary.alpha), independent-population SEM=$(summary.alpha_sem)")
 end

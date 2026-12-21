@@ -53,6 +53,15 @@ To parallelize particles, start Julia with multiple threads and append
 `--parallel-particles` to the scan command, or pass `parallel_particles=true`
 to `run_biased_correlation_scan`. Draws follow the same order in both modes.
 
+The ED routines `simulate_biased_born`, `simulate_biased_smc`,
+`biased_reference_sample` and `run_biased_correlation_scan` accept
+`fast_reductions=true`. The scan CLI accepts `--fast-reductions` with or
+without `--parallel-particles`. This option uses SIMD sums on contiguous
+Fibonacci paths for both projector probabilities. Floating-point rounding
+can change a draw or resampling decision near a threshold. Leave it off
+to reproduce the default summation order. A scan using this option stores
+`fast_reductions=true` in each population file. A missing key means false.
+
 ## Lyapunov spectrum
 
 ```julia

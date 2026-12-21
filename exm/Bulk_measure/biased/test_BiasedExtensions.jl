@@ -257,3 +257,21 @@ end
         end
     end
 end
+
+@testset "Contiguous channel sums in shared temporal probes" begin
+    mktempdir() do dir
+        path = joinpath(dir,"scan")
+        run_biased_correlation_scan(12,0.8,0.5,2,2,[1,3],1:2,path;
+            nparticles=9,ess_threshold=0.95,fast_reductions=true,
+            parallel_particles=true,bootstrap_samples=0)
+        for seed in 1:2, dt in (0,1,3)
+            x = biased_reference_sample(12,dt,seed;gamma_even=0.8,beta=0.5,
+                warmup=2,final_periods=2,nparticles=9,ess_threshold=0.95,fast_reductions=true)
+            d = load(joinpath(path,"dt$(dt)_population$(seed).jld2"))
+            @test d["fast_reductions"]
+            @test d["samples"] == x.samples
+            @test d["weights"] == x.weights
+            @test d["correlation"] == x.correlation
+        end
+    end
+end

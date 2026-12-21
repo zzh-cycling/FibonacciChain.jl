@@ -1612,3 +1612,39 @@ end
         end
     end
 end
+
+@testset "Staggered normalization at gate and layer boundaries" begin
+    # A one-event layer always materializes its final normalization. Compare
+    # a whole layer with this eager reference, including odd swap counts.
+    for L in (10,12), cols in (1,4)
+        plan = _staggered_reference_plan(L, (0.75,Inf), StaggeredGateCache(L))
+        x = normalize(randn(MersenneTwister(92),length(plan.basis),cols))
+        for layer in 1:2, replay in (false,true)
+            sites = plan.layer_sites[layer]
+            gates = plan.gates[layer]
+            strength = plan.strengths[layer]
+            fixed = replay ? BitMatrix([iseven(j) for i in 1:1, j in eachindex(sites)]) : nothing
+            rng = MersenneTwister(47)
+            other_rng = copy(rng)
+            record = falses(1,length(sites))
+            actual, _, cost = _staggered_evolve_layer!(copy(x),similar(x),strength,sites,
+                record,1,rng,fixed,gates)
+            expected, scratch = copy(x), similar(x)
+            eager_record = similar(record)
+            eager_cost = 0.0
+            for (j,site) in enumerate(sites)
+                single = (gates[1][j:j],gates[2][j:j])
+                outcome = view(eager_record,:,j:j)
+                sample = replay ? view(fixed,:,j:j) : nothing
+                expected, scratch, f = _staggered_evolve_layer!(expected,scratch,strength,
+                    (site,),outcome,1,other_rng,sample,single)
+                eager_cost += f
+            end
+            @test record == eager_record
+            @test actual == expected
+            @test norm(actual) ≈ 1 atol=1e-12
+            @test cost ≈ eager_cost atol=1e-6
+            @test rand(rng) == rand(other_rng)
+        end
+    end
+end

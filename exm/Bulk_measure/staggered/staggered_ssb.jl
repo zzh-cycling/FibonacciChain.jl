@@ -44,9 +44,9 @@ function _staggered_gate_map(cache, basis, model, site, strength, sign)
     end
 end
 
-function _apply_staggered_gate!(out, states, gate::_StaggeredGateMap)
+function _apply_staggered_gate!(out, states, gate::_StaggeredGateMap, input_scale=1.0)
     (; blocks, a, b, d, vacuum, tau) = gate
-    return _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau)
+    return _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau, input_scale)
 end
 
 function _staggered_layer_gates(cache, basis, model, strengths, layer_sites)
@@ -118,11 +118,14 @@ function _staggered_evolve_layer!(states, buffer, strength, sites,
     # At moderate finite strength, M_false + M_true is a scalar times I.
     # Use the direct map near the projective limit to avoid cancellation.
     complement_scale = strength <= 8 ? (1 + exp(-strength)) / sqrt(1 + exp(-2strength)) : 0.0
+    # Apply a pending normalization when the next gate loads its inputs.
+    # Keep the multiply before the gate to preserve branch probabilities.
+    input_scale = 1.0
     for (event, site) in enumerate(sites)
         use_complement = false
         if isnothing(samples)
             gate = layer_gates[1][event]
-            _apply_staggered_gate!(buffer, states, gate)
+            _apply_staggered_gate!(buffer, states, gate, input_scale)
             p₀ = sum(abs2, buffer)
             suppressed_vacuum = rand(rng) < p₀
             probability = suppressed_vacuum ? p₀ : 1 - p₀
@@ -131,26 +134,28 @@ function _staggered_evolve_layer!(states, buffer, strength, sites,
                     use_complement = true
                 else
                     gate = layer_gates[2][event]
-                    _apply_staggered_gate!(buffer, states, gate)
+                    _apply_staggered_gate!(buffer, states, gate, input_scale)
                 end
             end
         else
             suppressed_vacuum = samples[index, event]
             gate = layer_gates[suppressed_vacuum ? 1 : 2][event]
-            _apply_staggered_gate!(buffer, states, gate)
+            _apply_staggered_gate!(buffer, states, gate, input_scale)
             probability = sum(abs2, buffer)
         end
         probability > 0 && isfinite(probability) || error("Invalid branch at layer $index, site $site")
         scale = inv(sqrt(probability))
         if use_complement
-            @. buffer = (complement_scale * states - buffer) * scale
+            @. buffer = (complement_scale * (states * input_scale) - buffer) * scale
+            input_scale = 1.0
         else
-            buffer .*= scale
+            input_scale = scale
         end
         states, buffer = buffer, states
         record[index, event] = suppressed_vacuum
         free_energy -= log(probability)
     end
+    isone(input_scale) || (states .*= input_scale)
     return states, buffer, Float32(free_energy)
 end
 

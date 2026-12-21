@@ -89,7 +89,38 @@ _biased_projectors(basis, L) = [_fib_path_blocks(basis,L,site) for site in 1:L]
 # The orthogonal F move resolves the squared norms of both projectors.
 # Compute each directly, even in the projective limit, without subtracting
 # an almost-unit probability from one.
-function _biased_channel_weights(state, gate)
+# Contiguous runs expose SIMD reductions without gather loads. Use only
+# on request: the changed summation order can affect threshold decisions.
+function _biased_channel_weights(state, runs::_FibPathRuns)
+    c = sqrt(2 / (1 + sqrt(5.0)))
+    s = 2 / (1 + sqrt(5.0))
+    pv = pt = 0.0
+    @inbounds for r in axes(state,2)
+        for (i,j,n) in runs.pairs
+            @simd for k in 0:n-1
+                x, y = state[i+k,r], state[j+k,r]
+                pv += abs2(c*x + s*y)
+                pt += abs2(s*x - c*y)
+            end
+        end
+        for rows in runs.vacuum
+            @simd for i in rows
+                pv += abs2(state[i,r])
+            end
+        end
+        for rows in runs.tau
+            @simd for i in rows
+                pt += abs2(state[i,r])
+            end
+        end
+    end
+    return pv, pt
+end
+
+function _biased_channel_weights(state, gate::_FibPathBlocks, fast_reductions=false)
+    if fast_reductions && !isnothing(gate.runs)
+        return _biased_channel_weights(state, gate.runs)
+    end
     c = sqrt(2 / (1 + sqrt(5.0)))
     s = 2 / (1 + sqrt(5.0))
     pv = pt = 0.0
@@ -125,9 +156,11 @@ Unmodified Born sampling, full odd-then-even periods, all-zero fusion-path
 initial state by default. Returns physical replay record, prefix scores and
 logp (normalized Kraus probabilities). No bias is applied during evolution.
 Final state is returned in memory for observable evaluation; no files are written.
+Set `fast_reductions=true` for contiguous SIMD sums. The default retains the
+original order for seed replay, including near a sampling threshold.
 """
 function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
-    gamma_odd::Real=gamma_even, seed::Integer=1, initial_state=nothing)
+    gamma_odd::Real=gamma_even, seed::Integer=1, initial_state=nothing, fast_reductions::Bool=false)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     bias_field(1, gamma_even)
     bias_field(1, gamma_odd)
@@ -143,7 +176,7 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
         for (layer, gamma) in enumerate((gamma_odd, gamma_even))
             for (column, site) in enumerate(layer:2:L)
                 a, b = _biased_amplitudes(gamma)
-                pv, pt = _biased_channel_weights(state, gates[site])
+                pv, pt = _biased_channel_weights(state, gates[site], fast_reductions)
                 pp = a^2*pv + b^2*pt
                 0 <= pp <= 1+1e-12 || error("invalid Born probability")
                 chosen_plus = rand(rng) < clamp(pp, 0, 1)
@@ -162,9 +195,9 @@ function simulate_biased_born(L::Int, t::Int; gamma_even::Real,
         time_unit="complete_odd_then_even_period")
 end
 
-function _biased_smc_step!(rng, state, gate, amplitudes, field)
+function _biased_smc_step!(rng, state, gate, amplitudes, field, fast_reductions=false)
     a, b = amplitudes
-    pv, pt = _biased_channel_weights(state, gate)
+    pv, pt = _biased_channel_weights(state, gate, fast_reductions)
     np, nm = sqrt(a^2*pv + b^2*pt), sqrt(b^2*pv + a^2*pt)
     plus, logC = _biased_smc_choice(rng, np, nm, field)
     vacuum, tau, n = plus ? (a,b,np) : (b,a,nm)
@@ -214,10 +247,10 @@ end
 _biased_should_resample(ess,n,threshold) = ess < threshold*n - 100eps(Float64)*n
 
 function _biased_layer!(states, gates, sites, amplitudes, field, rng, counts, costs,
-    logweights, parity, samples, layer, workspace)
+    logweights, parity, samples, layer, workspace, fast_reductions)
     if isnothing(workspace)
         for (column,site) in enumerate(sites), particle in eachindex(states)
-            outcome, logC, cost = _biased_smc_step!(rng, states[particle], gates[site], amplitudes, field)
+            outcome, logC, cost = _biased_smc_step!(rng, states[particle], gates[site], amplitudes, field, fast_reductions)
             costs[particle] += cost
             counts[parity,particle] += outcome
             samples[layer,column,particle] = outcome == -1
@@ -234,7 +267,7 @@ function _biased_layer!(states, gates, sites, amplitudes, field, rng, counts, co
     Threads.@threads :static for particle in eachindex(states)
         for (column,site) in enumerate(sites)
             outcome, logC, cost = _biased_smc_step!(draws[particle,column], states[particle],
-                gates[site], amplitudes, field)
+                gates[site], amplitudes, field, fast_reductions)
             costs[particle] += cost
             counts[parity,particle] += outcome
             bits[column,particle] = outcome == -1
@@ -294,6 +327,8 @@ end
 Estimate the tilted Born ensemble with a locally tilted proposal and the exact
 per-event importance correction. `h` overrides beta for both layers, including
 at gamma=1. The initial state and odd-then-even schedule match `simulate_biased_born`.
+As in `simulate_biased_born`, `fast_reductions=true` changes the floating-point
+summation order and can change resampling at a threshold.
 Set `terminal_half_strength=true` to halve the final layer's lambda and bias
 field, matching the legacy monitored-dynamics boundary convention.
 
@@ -316,10 +351,10 @@ function simulate_biased_smc(L::Int, t::Int; gamma_even::Real,
     gamma_odd::Real=gamma_even, beta::Real=0, h::Union{Nothing,Real}=nothing,
     nparticles::Int=1000, ess_threshold::Real=0.5, seed::Integer=1, initial_state=nothing,
     terminal_half_strength::Bool=false, state_transform=nothing, period_observer=nothing,
-    parallel_particles::Bool=false)
+    parallel_particles::Bool=false, fast_reductions::Bool=false)
     return _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_threshold,
         seed, initial_state, terminal_half_strength, state_transform, period_observer,
-        parallel_particles)
+        parallel_particles, fast_reductions)
 end
 
 # A reusable prefix is an in-memory filtering population before R1 or R2. Its last
@@ -327,7 +362,7 @@ end
 # decision. Keep the log weights and RNG exactly as in the uninterrupted run.
 function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_threshold,
     seed, initial_state, terminal_half_strength=false, state_transform=nothing,
-    period_observer=nothing, parallel_particles=false, prefix=nothing,
+    period_observer=nothing, parallel_particles=false, fast_reductions=false, prefix=nothing,
     continuing=false, transform_times=nothing, geometry=nothing)
     L >= 4 && iseven(L) && t >= 0 || throw(ArgumentError("need even L>=4 and t>=0"))
     nparticles > 0 || throw(ArgumentError("nparticles must be positive"))
@@ -395,7 +430,7 @@ function _biased_smc(L, t; gamma_even, gamma_odd, beta, h, nparticles, ess_thres
         layer_amplitudes = half_terminal ? _biased_amplitudes(tanh(atanh(strength)/2)) : amplitudes[parity]
         layer_field = half_terminal ? fields[parity]/2 : fields[parity]
         _biased_layer!(states, projector_maps, parity:2:L, layer_amplitudes, layer_field,
-            rng, counts, record_free_energy, logweights, parity, samples, layer, workspace)
+            rng, counts, record_free_energy, logweights, parity, samples, layer, workspace, fast_reductions)
 
         shift = maximum(logweights)
         @. weights = exp(logweights - shift)

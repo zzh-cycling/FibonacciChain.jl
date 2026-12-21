@@ -78,25 +78,25 @@ function _fib_path_blocks(basis, L, site)
 end
 
 # Every row belongs to exactly one block, so out may alias states.
-function _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau)
+function _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau, input_scale=1.0)
     runs = blocks.runs
     if !isnothing(runs)
         @inbounds for r in axes(states,2)
             for (i,j,n) in runs.pairs
                 @simd for k in 0:n-1
-                    x, y = states[i+k,r], states[j+k,r]
+                    x, y = states[i+k,r]*input_scale, states[j+k,r]*input_scale
                     out[i+k,r] = a*x + b*y
                     out[j+k,r] = d*y + b*x
                 end
             end
             for rows in runs.vacuum
                 @simd for i in rows
-                    out[i,r] = vacuum*states[i,r]
+                    out[i,r] = vacuum*(states[i,r]*input_scale)
                 end
             end
             for rows in runs.tau
                 @simd for i in rows
-                    out[i,r] = tau*states[i,r]
+                    out[i,r] = tau*(states[i,r]*input_scale)
                 end
             end
         end
@@ -105,17 +105,17 @@ function _fib_apply_blocks!(out, states, blocks, a, b, d, vacuum, tau)
     @inbounds for r in axes(states, 2)
         @simd for k in eachindex(blocks.zero)
             i, j = blocks.zero[k], blocks.one[k]
-            x, y = states[i,r], states[j,r]
+            x, y = states[i,r]*input_scale, states[j,r]*input_scale
             out[i,r] = a*x + b*y
             out[j,r] = d*y + b*x
         end
         @simd for k in eachindex(blocks.vacuum)
             i = blocks.vacuum[k]
-            out[i,r] = vacuum*states[i,r]
+            out[i,r] = vacuum*(states[i,r]*input_scale)
         end
         @simd for k in eachindex(blocks.tau)
             i = blocks.tau[k]
-            out[i,r] = tau*states[i,r]
+            out[i,r] = tau*(states[i,r]*input_scale)
         end
     end
     return out

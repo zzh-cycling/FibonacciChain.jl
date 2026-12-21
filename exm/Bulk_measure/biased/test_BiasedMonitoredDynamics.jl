@@ -204,3 +204,31 @@ end
         @test _biased_apply!(copy(state),gate,0.9,0.3,1.0) ≈ expected atol=1e-13
     end
 end
+
+@testset "Optional contiguous channel sums" begin
+    L = 12
+    model = AnyonModel(FibonacciAnyon(),L;pbc=true)
+    basis = anyon_basis(model)
+    x = normalize(randn(MersenneTwister(16),ComplexF64,length(basis),4))
+    for site in 1:L
+        gate = _fib_path_blocks(basis,L,site)
+        pv, pt = _biased_channel_weights(x,gate,true)
+        P = FibonacciChain.measure_matrix(model,Inf,site,true)
+        @test pv ≈ sum(abs2,P*x) atol=1e-13
+        @test pt ≈ sum(abs2,x-P*x) atol=1e-13
+    end
+    kw = (;gamma_even=0.8,gamma_odd=0.5,seed=29)
+    born = simulate_biased_born(L,8;kw...)
+    fast = simulate_biased_born(L,8;kw...,fast_reductions=true)
+    @test fast.samples == born.samples
+    @test fast.logp ≈ born.logp atol=1e-11
+    @test fast.state ≈ born.state atol=1e-12
+    options = (;kw...,beta=0.7,nparticles=16,ess_threshold=0.99,initial_state=x)
+    ref = simulate_biased_smc(L,4;options...)
+    trial = simulate_biased_smc(L,4;options...,fast_reductions=true)
+    @test trial.samples == ref.samples
+    @test trial.resampled_layers == ref.resampled_layers
+    @test trial.weights ≈ ref.weights atol=1e-12
+    @test trial.logZ ≈ ref.logZ atol=1e-12
+    @test trial.record_free_energy ≈ ref.record_free_energy atol=1e-11
+end
